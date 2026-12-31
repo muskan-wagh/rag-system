@@ -1,5 +1,6 @@
 import { API_BASE } from "./constants"
 import { apiFetch } from "./api-fetch"
+import { readApiResponse } from "./http"
 
 /**
  * Candidate API — session-cookie based (HttpOnly hs_candidate cookie).
@@ -14,9 +15,13 @@ async function candidateRequest<T>(endpoint: string, options?: RequestInit): Pro
     credentials: "include",
     headers: { "Content-Type": "application/json", ...((options?.headers as Record<string, string>) || {}) },
   })
-  const body = (await res.json()) as { success: boolean; data?: T; error?: string };
+  // Never `res.json()` blindly: a non-JSON body (HTML 404 from an unbuilt
+  // route, proxy error page) must surface as a readable message, not a
+  // `SyntaxError` that leaves the candidate stuck on a loading screen.
+  const body = await readApiResponse<T>(res, endpoint);
   if (!body.success) throw new Error(body.error || "Request failed");
-  return body.data as T;
+  if (body.data === undefined) throw new Error("The server returned an empty response");
+  return body.data;
 }
 
 export interface SafeQuestion {
@@ -42,7 +47,7 @@ export interface CandidateAssessment {
   };
   questions: SafeQuestion[];
   attempt: { id: string; status: string; started_at: string; expires_at: string | null; attempt_number: number } | null;
-  answers: Array<{ question_id: string; answer: Record<string, unknown>; language: string | null; updated_at: string }>;
+  answers: Array<{ question_id: string; answer: Record<string, unknown>; language: string | null; code: string | null; updated_at: string }>;
 }
 
 export interface RunCodeResult {
@@ -106,4 +111,31 @@ export const candidateApi = {
     }>("/candidate/interview/exchange", { method: "POST", body: JSON.stringify({ token }) }),
   getInterview: () =>
     candidateRequest<Record<string, unknown>>("/candidate/interview", { method: "GET" }),
+  getInterviewCodingSession: () =>
+    candidateRequest<Record<string, unknown>>("/candidate/interview/coding-session", { method: "GET" }),
+  updateInterviewCode: (code: string, version: number) =>
+    candidateRequest<{ version: number; deduplicated?: boolean }>("/candidate/interview/coding-session/code", {
+      method: "PATCH",
+      body: JSON.stringify({ code, version }),
+    }),
+  runInterviewCode: () =>
+    candidateRequest<Record<string, unknown>>("/candidate/interview/coding-session/run", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  getMyReport: () => candidateRequest<Record<string, unknown>>("/candidate/report", { method: "GET" }),
+  getLivekitToken: () =>
+    candidateRequest<{
+      videoEnabled: boolean;
+      token?: string;
+      url?: string;
+      room?: string;
+      identity?: string;
+      expiresIn?: number;
+    }>("/candidate/interview/livekit-token", { method: "POST", body: JSON.stringify({}) }),
+  logVideoEvent: (type: "camera_disabled" | "mic_disabled" | "camera_enabled" | "mic_enabled") =>
+    candidateRequest<{ logged: boolean }>("/candidate/interview/video-event", {
+      method: "POST",
+      body: JSON.stringify({ type }),
+    }),
 };

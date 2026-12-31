@@ -1,5 +1,6 @@
 import { API_BASE, CANDIDATE_STATUS } from "./constants"
 import { apiFetch } from "./api-fetch"
+import { readApiResponse } from "./http"
 import type {
   ApiResponse,
   ParsedJD,
@@ -61,7 +62,7 @@ async function request<T>(
     ...options,
     headers: { ...headers, ...(options?.headers as Record<string, string> || {}) },
   })
-  return res.json() as Promise<ApiResponse<T>>
+  return readApiResponse<T>(res, endpoint)
 }
 
 export function createApiClient(getToken: () => Promise<string | null>) {
@@ -569,12 +570,111 @@ export function createApiClient(getToken: () => Promise<string | null>) {
       ),
 
     // === Unified hiring workflow ===
+    getJobConfig: (jobId: string) =>
+      withAuth((a) =>
+        request<{ jobId: string; progression_config: Record<string, boolean> }>(
+          `/jobs/${jobId}/config`,
+          { method: "GET" },
+          a,
+        ),
+      ),
+
+    updateJobConfig: (jobId: string, config: Record<string, boolean>) =>
+      withAuth((a) =>
+        request<{ jobId: string; progression_config: Record<string, boolean> }>(
+          `/jobs/${jobId}/config`,
+          { method: "PATCH", body: JSON.stringify({ progression_config: config }) },
+          a,
+        ),
+      ),
+
+    getHiringSummary: (jobId: string) =>
+      withAuth((a) =>
+        request<{
+          jobId: string;
+          total: number;
+          stages: Record<string, number>;
+          stageCandidates: Record<string, string[]>;
+          screening: { screened: number; passed: number; failed: number; overridden: number; passRate: number };
+          assessment: { templatePublished: boolean; invited: number; started: number; completed: number; passed: number; passRate: number };
+          technical: { count: number; technical: number; hr: number; evalOutcomes: Record<string, number> };
+          final: { decisions: number; hired: number; rejected: number };
+          dropOffs: { screeningFailed: number; assessmentNotPassed: number; rejected: number };
+        }>(`/jobs/${jobId}/hiring-summary`, { method: "GET" }, a),
+      ),
+
+    /** Job pipeline from the authoritative job_applications table. */
+    getJobPipeline: (jobId: string) =>
+      withAuth((a) =>
+        request<{
+          jobId: string;
+          total: number;
+          counts: Record<string, number>;
+          byStage: Record<string, Array<{ id: string; name: string }>>;
+        }>(`/jobs/${jobId}/pipeline`, { method: "GET" }, a),
+      ),
+
+    /** Job candidates, one row per person (dedupe guaranteed by the DB). */
+    getJobCandidates: (jobId: string, opts?: { stage?: string; limit?: number; offset?: number }) => {
+      const q = new URLSearchParams();
+      if (opts?.stage) q.set("stage", opts.stage);
+      if (opts?.limit) q.set("limit", String(opts.limit));
+      if (opts?.offset) q.set("offset", String(opts.offset));
+      const qs = q.toString();
+      return withAuth((a) =>
+        request<{ jobId: string; candidates: Array<Record<string, unknown>>; total: number }>(
+          `/jobs/${jobId}/candidates${qs ? `?${qs}` : ""}`,
+          { method: "GET" },
+          a,
+        ),
+      );
+    },
+
+    generateAssessment: (data: {
+      job_id: string;
+      question_types: { mcq?: number; coding?: number; sql?: number; subjective?: number };
+      difficulty?: string;
+      duration_minutes?: number;
+      passing_score?: number;
+      marks_per_question?: number;
+    }) =>
+      withAuth((a) =>
+        request<{ assessmentId: string; questions: unknown[]; model: string; dropped: number }>(
+          "/assessments/generate",
+          { method: "POST", body: JSON.stringify(data) },
+          a,
+        ),
+      ),
+
+    regenerateQuestion: (assessmentId: string, questionId: string, type?: string) =>
+      withAuth((a) =>
+        request<import("./types").AssessmentQuestion>(
+          `/assessments/${assessmentId}/questions/${questionId}/regenerate`,
+          { method: "POST", body: JSON.stringify(type ? { type } : {}) },
+          a,
+        ),
+      ),
+
     runScreening: (jobId: string, data?: { candidateIds?: string[]; jdText?: string }) =>
       withAuth((a) =>
-        request<{ queued: boolean }>(`/jobs/${jobId}/screening/run`, {
+        request<{ queued: boolean; deduplicated: boolean }>(`/jobs/${jobId}/screening/run`, {
           method: "POST",
           body: JSON.stringify(data || {}),
         }, a),
+      ),
+
+    getScreeningStatus: (jobId: string) =>
+      withAuth((a) =>
+        request<{
+          queueState: string;
+          screened: number;
+          passed: number;
+          failed: number;
+          overridden: number;
+          pending: number;
+          totalCandidates: number;
+          lastUpdated: string | null;
+        }>(`/jobs/${jobId}/screening/status`, { method: "GET" }, a),
       ),
 
     listScreeningResults: (jobId: string) =>
@@ -605,6 +705,126 @@ export function createApiClient(getToken: () => Promise<string | null>) {
         }>(`/candidates/${candidateId}/hiring-progress${qs}`, { method: "GET" }, a);
       }),
 
+    // === Recruitment workspace (job-scoped) ===
+    //
+    // One call per selected job. The backend resolves ownership from the job,
+    // so a recruiter who does not own the job gets a 404 rather than another
+    // tenant's pipeline.
+
+    getWorkspace: (jobId: string) =>
+      withAuth((a) =>
+        request<import("./types").WorkspacePayload>(`/jobs/${jobId}/workspace`, { method: "GET" }, a),
+      ),
+
+    /** Candidates shortlisted for THIS job — the assessment eligibility list. */
+    listShortlisted: (jobId: string) =>
+      withAuth((a) =>
+        request<{ jobId: string; candidates: import("./types").WorkspaceCandidate[]; total: number }>(
+          `/jobs/${jobId}/shortlisted`,
+          { method: "GET" },
+          a,
+        ),
+      ),
+
+    /** Unified per-application journey for one candidate on one job. */
+    getJourney: (jobId: string, candidateId: string) =>
+      withAuth((a) =>
+        request<import("./types").CandidateJourney>(`/jobs/${jobId}/applications/${candidateId}/journey`, {
+          method: "GET",
+        }, a),
+      ),
+
+    /** Everything the candidate-profile panel needs for one application. */
+    getApplicationContext: (jobId: string, candidateId: string) =>
+      withAuth((a) =>
+        request<import("./types").ApplicationContext>(`/jobs/${jobId}/applications/${candidateId}/context`, {
+          method: "GET",
+        }, a),
+      ),
+
+    getShortlistEligibility: (jobId: string, candidateId: string) =>
+      withAuth((a) =>
+        request<import("./types").ShortlistEligibility>(
+          `/jobs/${jobId}/applications/${candidateId}/shortlist-eligibility`,
+          { method: "GET" },
+          a,
+        ),
+      ),
+
+    /**
+     * Shortlist for one job. Idempotent server-side: a double click resolves to
+     * a single event, and the response reports whether anything actually changed.
+     */
+    shortlist: (jobId: string, candidateId: string, note?: string) =>
+      withAuth((a) =>
+        request<import("./types").ShortlistResult>(
+          `/jobs/${jobId}/applications/${candidateId}/shortlist`,
+          { method: "POST", body: JSON.stringify({ note: note ?? "" }) },
+          a,
+        ),
+      ),
+
+    /** Reverse a shortlist. Audited, not erased. */
+    unshortlist: (jobId: string, candidateId: string, reason?: string, toStage?: "Screening" | "Applied") =>
+      withAuth((a) =>
+        request<{ applicationId: string; stage: string; changed: boolean; message: string }>(
+          `/jobs/${jobId}/applications/${candidateId}/shortlist`,
+          { method: "DELETE", body: JSON.stringify({ reason: reason ?? "", toStage }) },
+          a,
+        ),
+      ),
+
+    /**
+     * Explicit recruiter decision: advance, hold or reject. A passing score is
+     * recorded as context only — it never chooses the destination.
+     */
+    decide: (
+      jobId: string,
+      candidateId: string,
+      data: {
+        decision: "Technical Round" | "Interview" | "Final Decision" | "Hold" | "Rejected";
+        reason?: string;
+        interviewerName?: string;
+        percentage?: number;
+        passed?: boolean;
+        assessmentId?: string;
+      },
+    ) =>
+      withAuth((a) =>
+        request<import("./types").DecisionResult>(`/jobs/${jobId}/applications/${candidateId}/decision`, {
+          method: "POST",
+          body: JSON.stringify(data),
+        }, a),
+      ),
+
+    getAssessmentPermission: (jobId: string, candidateId: string) =>
+      withAuth((a) =>
+        request<{ allowed: boolean; reason: string | null; applicationId: string | null }>(
+          `/jobs/${jobId}/applications/${candidateId}/assessment-permission`,
+          { method: "GET" },
+          a,
+        ),
+      ),
+
+    /** Open or close a job. Closing preserves every record. */
+    setJobStatus: (jobId: string, status: "open" | "closed", reason?: string) =>
+      withAuth((a) =>
+        request<{ jobId: string; title: string; status: string; changed: boolean; message: string }>(
+          `/jobs/${jobId}/status`,
+          { method: "PATCH", body: JSON.stringify({ status, reason }) },
+          a,
+        ),
+      ),
+
+    updateJobAutomation: (jobId: string, progressionConfig: Record<string, boolean>) =>
+      withAuth((a) =>
+        request<{ jobId: string; progression_config: Record<string, boolean> }>(
+          `/jobs/${jobId}/automation`,
+          { method: "PATCH", body: JSON.stringify({ progression_config: progressionConfig }) },
+          a,
+        ),
+      ),
+
     getInterviewStage: (candidateId: string) =>
       withAuth((a) =>
         request<{ interviews: unknown[]; invites: unknown[]; evaluations: unknown[] }>(
@@ -630,6 +850,118 @@ export function createApiClient(getToken: () => Promise<string | null>) {
           body: JSON.stringify(data),
         }, a),
       ),
+
+    rescheduleStageInterview: (interviewId: string, data: Record<string, unknown>) =>
+      withAuth((a) =>
+        request<{ interviewId: string; version: number; inviteLink: string }>(
+          `/interviews/${interviewId}/schedule`,
+          { method: "PATCH", body: JSON.stringify(data) },
+          a,
+        ),
+      ),
+
+    cancelInterview: (interviewId: string) =>
+      withAuth((a) =>
+        request<{ cancelled: boolean }>(`/interviews/${interviewId}/cancel`, { method: "POST" }, a),
+      ),
+
+    resendInterviewInvite: (interviewId: string) =>
+      withAuth((a) =>
+        request<{ resent: boolean; inviteLink: string }>(`/interviews/${interviewId}/resend`, { method: "POST" }, a),
+      ),
+
+    updateInterviewStatus: (interviewId: string, status: string) =>
+      withAuth((a) =>
+        request<{ status: string }>(`/interviews/${interviewId}/status`, {
+          method: "PATCH",
+          body: JSON.stringify({ status }),
+        }, a),
+      ),
+
+    listInterviewProblems: () =>
+      withAuth((a) => request<Array<Record<string, unknown>>>(`/interviews/problems`, { method: "GET" }, a)),
+
+    getCodingSession: (interviewId: string) =>
+      withAuth((a) =>
+        request<Record<string, unknown>>(`/interviews/${interviewId}/coding-session`, { method: "GET" }, a),
+      ),
+
+    pushCodingProblem: (interviewId: string, problemId: string) =>
+      withAuth((a) =>
+        request<{ version: number }>(`/interviews/${interviewId}/coding-session/problem`, {
+          method: "POST",
+          body: JSON.stringify({ problemId }),
+        }, a),
+      ),
+
+    resetCodingSession: (interviewId: string) =>
+      withAuth((a) =>
+        request<{ version: number }>(`/interviews/${interviewId}/coding-session/reset`, { method: "POST" }, a),
+      ),
+
+    runCodingSession: (interviewId: string) =>
+      withAuth((a) =>
+        request<Record<string, unknown>>(`/interviews/${interviewId}/coding-session/run`, {
+          method: "POST",
+          body: JSON.stringify({}),
+        }, a),
+      ),
+
+    endInterview: (interviewId: string) =>
+      withAuth((a) =>
+        request<{ ended: boolean }>(`/interviews/${interviewId}/end`, { method: "POST" }, a),
+      ),
+
+    getLivekitToken: (interviewId: string) =>
+      withAuth((a) =>
+        request<{
+          videoEnabled: boolean;
+          token?: string;
+          url?: string;
+          room?: string;
+          identity?: string;
+          expiresIn?: number;
+        }>(`/interviews/${interviewId}/livekit-token`, { method: "POST", body: JSON.stringify({}) }, a),
+      ),
+
+    listReports: (candidateId: string) =>
+      withAuth((a) =>
+        request<Array<Record<string, unknown>>>(`/candidates/${candidateId}/reports`, { method: "GET" }, a),
+      ),
+
+    generateReport: (candidateId: string, data: Record<string, unknown>) =>
+      withAuth((a) =>
+        request<{ reportId: string; version: number }>(`/candidates/${candidateId}/reports/generate`, {
+          method: "POST",
+          body: JSON.stringify(data),
+        }, a),
+      ),
+
+    sendReport: (candidateId: string, reportId: string, resend?: boolean) =>
+      withAuth((a) =>
+        request<{ queued: boolean }>(`/candidates/${candidateId}/reports/${reportId}/send`, {
+          method: "POST",
+          body: JSON.stringify({ resend: resend === true }),
+        }, a),
+      ),
+
+    finalDecision: (candidateId: string, data: Record<string, unknown>) =>
+      withAuth((a) =>
+        request<{ decision: string; report: Record<string, unknown> }>(`/candidates/${candidateId}/final-decision`, {
+          method: "POST",
+          body: JSON.stringify(data),
+        }, a),
+      ),
+
+    downloadReport: async (candidateId: string, reportId: string): Promise<Blob> => {
+      const token = await getToken()
+      const res = await apiFetch(`${API_BASE}/candidates/${candidateId}/reports/${reportId}/download`, {
+        method: "GET",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      })
+      if (!res.ok) throw new Error("Download failed")
+      return res.blob()
+    },
 
     listProctoring: (attemptId: string) =>
       withAuth((a) =>

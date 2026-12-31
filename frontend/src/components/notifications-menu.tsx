@@ -83,7 +83,7 @@ function NotificationsContent({ onNavigated }: { onNavigated: () => void }) {
         </div>
         {count > 0 && (
           <Link
-            href={ROUTES.interview}
+            href={ROUTES.workspace(undefined, "technical")}
             onClick={onNavigated}
             className="text-[11px] font-medium text-muted transition-colors duration-120 hover:text-ink"
           >
@@ -108,7 +108,7 @@ function NotificationsContent({ onNavigated }: { onNavigated: () => void }) {
             {interviewsToday.length > 0 && (
               <li className="px-4 py-3">
                 <button
-                  onClick={() => go(ROUTES.interview)}
+                  onClick={() => go(ROUTES.workspace(undefined, "technical"))}
                   className="flex w-full items-center gap-3 rounded-md text-left transition-colors duration-120"
                 >
                   <div className="flex size-7 shrink-0 items-center justify-center rounded-md bg-soft text-muted">
@@ -246,7 +246,7 @@ export function NotificationsMenu() {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: -6, scale: 0.97 }}
             transition={{ duration: 0.14, ease: [0.25, 0.1, 0.25, 1] }}
-            className="absolute right-0 top-full z-50 mt-2 origin-top-right overflow-hidden rounded-lg border border-border bg-surface shadow-[0_20px_60px_rgba(0,0,0,0.16)]"
+            className="absolute right-0 top-full z-50 mt-2 origin-top-right overflow-hidden rounded-xl border border-border bg-surface shadow-xs shadow-xl"
           >
             <NotificationsContent onNavigated={() => setOpen(false)} />
           </motion.div>
