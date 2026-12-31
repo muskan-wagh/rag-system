@@ -113,16 +113,30 @@ export default function AssessmentsWorkspacePage() {
   const showWorkspaceSkeleton = loadingWorkspace && !workspace && !error
   const showWorkspaceError = Boolean(workspaceError) && !workspace
 
+  /**
+   * Summary cards. Every value comes from `counts`, which the backend derives
+   * from persisted rows — never from a placeholder. Each card is a filter
+   * shortcut into the tab that owns that number.
+   */
   const tiles = useMemo(() => {
     if (!workspace) return []
     const c = workspace.counts
     return [
       { label: "Shortlisted", value: c.shortlisted, stage: "shortlisting" as const },
-      { label: "Invited", value: c.invited, stage: "invitations" as const },
+      { label: "Assessments drafted", value: workspace.job.assessmentCount, stage: "setup" as const },
+      { label: "Published", value: workspace.job.publishedAssessmentCount, stage: "setup" as const },
+      { label: "Invitations sent", value: c.invited, stage: "invitations" as const },
+      { label: "Pending", value: c.readyToSend, stage: "invitations" as const },
       { label: "In progress", value: c.inProgress, stage: "results" as const },
       { label: "Completed", value: c.completed, stage: "results" as const },
-      { label: "Failed", value: c.failed, stage: "results" as const },
+      { label: "Passed", value: c.passed, stage: "results" as const },
+      { label: "Awaiting review", value: c.awaitingReview, stage: "results" as const },
+      { label: "Failed to deliver", value: c.failed, stage: "invitations" as const },
       { label: "Technical round", value: c.technicalRound, stage: "technical" as const },
+      { label: "Interviews", value: c.interview, stage: "interview" as const },
+      { label: "Final decision", value: c.finalDecision, stage: "interview" as const },
+      { label: "Hired", value: c.hired, stage: "interview" as const },
+      { label: "Rejected", value: c.rejected, stage: "shortlisting" as const },
     ]
   }, [workspace])
 
@@ -143,12 +157,19 @@ export default function AssessmentsWorkspacePage() {
           <Badge variant={workspace.job.status === "closed" ? "secondary" : "success"}>
             {workspace.job.status === "closed" ? "Closed" : "Open"}
           </Badge>
+          <span className="font-data text-[12px] text-muted">{workspace.job.title}</span>
+          <span className="font-data text-[11px] text-faint">
+            {workspace.job.id.slice(0, 8)}
+          </span>
           <span className="text-[12px] text-muted">
-            {workspace.counts.applied + workspace.counts.screening + workspace.counts.shortlisted +
-              workspace.counts.assessment + workspace.counts.technicalRound +
-              workspace.counts.interview + workspace.counts.finalDecision +
-              workspace.counts.hired + workspace.counts.rejected + workspace.counts.hold}{" "}
-            candidate{workspace.pipeline.length === 1 ? "" : "s"} in this pipeline
+            {workspace.pipelineTotal} candidate{workspace.pipelineTotal === 1 ? "" : "s"} in this
+            pipeline
+            {workspace.pipelineTruncated && (
+              <span className="text-faint">
+                {" "}
+                (showing the first {workspace.pipelineLoaded})
+              </span>
+            )}
           </span>
         </div>
       )}
@@ -187,6 +208,33 @@ export default function AssessmentsWorkspacePage() {
         <div className="space-y-2">
           <Skeleton className="h-9 w-64" />
           <Skeleton className="h-10 w-full" />
+        </div>
+      )}
+
+      {!loadingWorkspace && workspace && stage !== "jobs" && (
+        <div className="rounded-[10px] border border-border bg-surface/60 p-3">
+          <div className="mb-2.5 flex items-baseline justify-between gap-2">
+            <h2 className="text-[11px] font-medium uppercase tracking-[0.08em] text-faint">
+              This role at a glance
+            </h2>
+            <span className="text-[11px] text-faint">Select a card to jump to it</span>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-5">
+            {tiles.map((tile) => (
+              <button
+                key={tile.label}
+                type="button"
+                onClick={() => setStage(tile.stage)}
+                aria-label={`${tile.value} ${tile.label.toLowerCase()}`}
+                className="rounded-[8px] border border-border bg-surface p-2.5 text-left transition-colors duration-120 hover:border-ink/20 hover:bg-surface-secondary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink"
+              >
+                <span className="block font-data text-[18px] leading-none font-medium tabular-nums text-ink">
+                  {tile.value}
+                </span>
+                <span className="mt-1 block text-[11px] text-faint">{tile.label}</span>
+              </button>
+            ))}
+          </div>
         </div>
       )}
 
@@ -266,24 +314,6 @@ export default function AssessmentsWorkspacePage() {
             </TabsPanel>
           ))}
         </Tabs>
-      )}
-
-      {!loadingWorkspace && workspace && stage !== "jobs" && (
-        <div className="grid grid-cols-2 gap-2 border-t border-border pt-4 sm:grid-cols-3 lg:grid-cols-6">
-          {tiles.map((tile) => (
-            <button
-              key={tile.label}
-              type="button"
-              onClick={() => setStage(tile.stage)}
-              className="rounded-[8px] border border-border bg-surface p-3 text-left transition-colors duration-120 hover:bg-surface-secondary"
-            >
-              <span className="block font-data text-[18px] font-medium tabular-nums text-ink">
-                {tile.value}
-              </span>
-              <span className="mt-0.5 block text-[11px] text-faint">{tile.label}</span>
-            </button>
-          ))}
-        </div>
       )}
     </div>
   )

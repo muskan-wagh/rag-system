@@ -251,38 +251,60 @@ export interface GenerationResult {
   model: string;
   /** Valid AI questions dropped by the builder gate (for logging/debugging). */
   dropped: number;
+  /** How many model round-trips were needed. 1 = first attempt succeeded. */
+  attempts: number;
+  /**
+   * Per-question reasons the model output was rejected, surfaced to the
+   * recruiter so a partial batch is explainable rather than mysterious.
+   * Empty on a clean run.
+   */
+  warnings: string[];
+}
+
+/** Thrown when a single model round-trip yields nothing usable. */
+class GenerationAttemptError extends Error {
+  constructor(message: string, readonly detail?: string) {
+    super(message);
+    this.name = 'GenerationAttemptError';
+  }
 }
 
 /**
- * Generate draft questions. Throws when the model output yields zero
- * publish-valid questions. Pure apart from the injectable LLM call.
+ * One model round-trip. Returns nothing usable only when the ENTIRE batch is
+ * unusable — a partially valid batch always survives (see the salvage path).
  */
-export async function generateAssessmentQuestions(
+async function runGenerationAttempt(
   request: GenerationRequest,
-  llm: LlmFn = chatCompletion,
-): Promise<GenerationResult> {
-  const requested = totalRequestedCount(request);
-  if (requested <= 0) {
-    throw new Error('Request at least 1 question across mcq/coding/sql/subjective.');
-  }
-  if (requested > 50) {
-    throw new Error('Cannot generate more than 50 questions in one request.');
-  }
-  const defaultMarks = request.defaultMarks ?? 2;
+  defaultMarks: number,
+  llm: LlmFn,
+  repairHint: string,
+  priorContent?: string,
+): Promise<{ questions: NormalizedGeneratedQuestion[]; model: string; dropped: number; warnings: string[] }> {
   let validated: { questions: AiQuestion[] };
+  /** Questions the model returned that could not be parsed at all. */
+  const contractWarnings: string[] = [];
 
   const { system, user } = buildGenerationPrompt(request);
-  const response = await llm(
-    [
-      { role: 'system', content: system },
-      { role: 'user', content: user },
-    ],
-    { temperature: 0.4, maxTokens: 8192 },
-  );
+  const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+    { role: 'system', content: system },
+    { role: 'user', content: user },
+  ];
+  if (repairHint) {
+    // Controlled repair turn: show the model exactly what it got wrong and ask
+    // for a corrected batch, instead of blindly re-rolling and hoping.
+    if (priorContent) messages.push({ role: 'assistant', content: priorContent });
+    messages.push({ role: 'user', content: repairHint });
+  }
 
-  const parsed = extractJson<unknown>(response.content || '');
+  const response = await llm(messages, { temperature: 0.4, maxTokens: 8192 });
+  const rawContent = response.content || '';
+
+  const parsed = extractJson<unknown>(rawContent);
   if (!parsed) {
-    throw new Error('AI did not return parseable JSON. Please try again.');
+    throw new GenerationAttemptError(
+      'AI did not return parseable JSON. Please try again.',
+      'response was not valid JSON',
+    );
   }
 
   const normalized = normalizeAiQuestions(parsed);
@@ -291,7 +313,7 @@ export async function generateAssessmentQuestions(
     // Salvage per question rather than discarding the whole batch: a single
     // unusable question must not cost the recruiter the other eight. Each
     // question is validated on its own; the batch only fails when NOTHING
-    // survives, which is the honest signal to report "try again".
+    // survives, which is the honest signal to retry.
     const rawQuestions =
       normalized && typeof normalized === 'object'
         ? (normalized as { questions?: unknown[] }).questions
@@ -300,7 +322,13 @@ export async function generateAssessmentQuestions(
       logger.warn('AI assessment JSON failed contract validation', {
         issues: contract.error.issues.slice(0, 5),
       });
-      throw new Error('AI returned an unexpected question format. Please try again.');
+      throw new GenerationAttemptError(
+        'AI returned an unexpected question format. Please try again.',
+        contract.error.issues
+          .slice(0, 5)
+          .map((i) => `${i.path.join('.')}: ${i.message}`)
+          .join('; '),
+      );
     }
 
     const accepted: AiQuestion[] = [];
@@ -313,7 +341,10 @@ export async function generateAssessmentQuestions(
 
     if (accepted.length === 0) {
       logger.warn('AI assessment JSON failed contract validation', { issues: rejected.slice(0, 5) });
-      throw new Error('AI returned an unexpected question format. Please try again.');
+      throw new GenerationAttemptError(
+        'AI returned an unexpected question format. Please try again.',
+        rejected.slice(0, 5).join('; '),
+      );
     }
 
     logger.warn('AI assessment JSON partially invalid; keeping usable questions', {
@@ -321,13 +352,18 @@ export async function generateAssessmentQuestions(
       dropped: rejected.length,
       issues: rejected.slice(0, 5),
     });
+    // Contract-level rejections are surfaced to the recruiter too. Without
+    // this, a question silently vanished from the batch and the recruiter saw
+    // a short draft with no explanation of where the missing ones went.
+    contractWarnings.push(...rejected.map((r) => `Skipped malformed question ${r}`));
     validated = { questions: accepted };
   } else {
     validated = contract.data;
   }
 
   const questions: NormalizedGeneratedQuestion[] = [];
-  let dropped = 0;
+  const warnings: string[] = [...contractWarnings];
+  let dropped = contractWarnings.length;
   for (const ai of validated.questions) {
     const normalized = normalizeGeneratedQuestion(ai, defaultMarks);
     const errors = validateQuestion({
@@ -341,6 +377,9 @@ export async function generateAssessmentQuestions(
     });
     if (errors.length > 0) {
       dropped += 1;
+      // Recorded so a partial batch explains itself to the recruiter instead
+      // of silently shrinking. Never fatal on its own.
+      warnings.push(`Skipped 1 ${normalized.type} question: ${errors[0]}`);
       logger.warn('Dropping AI question that failed builder validation', {
         type: normalized.type,
         errors: errors.slice(0, 3),
@@ -351,7 +390,78 @@ export async function generateAssessmentQuestions(
   }
 
   if (questions.length === 0) {
-    throw new Error('AI questions failed validation. Please try again.');
+    throw new GenerationAttemptError(
+      'AI questions failed validation. Please try again.',
+      `${validated.questions.length} question(s) generated, none usable`,
+    );
   }
-  return { questions, model: response.model, dropped };
+  return { questions, model: response.model, dropped, warnings };
+}
+
+/**
+ * Generate draft questions.
+ *
+ * Retries ONCE, with a targeted repair instruction, when a round-trip yields
+ * nothing usable — the common real-world case being a model that emits
+ * `"correctOption": null` everywhere or a truncated JSON blob. The retry is
+ * bounded (never more than `maxAttempts` total) so a persistently broken model
+ * cannot loop or silently double the recruiter's token spend.
+ *
+ * Partial batches are never retried: a salvageable batch is returned as-is
+ * with `warnings`, because re-rolling would discard questions that are
+ * already valid. Only a TOTAL failure escalates.
+ */
+export async function generateAssessmentQuestions(
+  request: GenerationRequest,
+  llm: LlmFn = chatCompletion,
+  maxAttempts: number = 2,
+): Promise<GenerationResult> {
+  const requested = totalRequestedCount(request);
+  if (requested <= 0) {
+    throw new Error('Request at least 1 question across mcq/coding/sql/subjective.');
+  }
+  if (requested > 50) {
+    throw new Error('Cannot generate more than 50 questions in one request.');
+  }
+  const defaultMarks = request.defaultMarks ?? 2;
+
+  let lastError: Error | null = null;
+  let lastDetail: string | undefined;
+
+  for (let attempt = 1; attempt <= Math.max(1, maxAttempts); attempt += 1) {
+    const repairHint =
+      attempt === 1
+        ? ''
+        : [
+            'Your previous response could not be used. Regenerate the complete batch and follow these rules exactly:',
+            '- OMIT any field that does not apply to the question type. Do not write null.',
+            '- mcq: "options" must have at least 2 entries AND "correctOption" must be the 0-based index of the correct one.',
+            '- coding: "language", "starter_code" and at least one "test_cases" entry with "expected_output".',
+            '- sql: "schema_ddl" plus either "expected_query" or "expected_result".',
+            '- subjective: "rubric".',
+            '- Every question MUST have a non-empty "prompt" and a valid "type".',
+            lastDetail ? `- The previous attempt failed because: ${lastDetail}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+
+    try {
+      const result = await runGenerationAttempt(request, defaultMarks, llm, repairHint);
+      return { ...result, attempts: attempt };
+    } catch (error) {
+      // Only an unusable BATCH escalates. Anything unexpected (network, auth,
+      // provider 5xx) propagates immediately — retrying those just doubles
+      // the latency and hides a real outage.
+      if (!(error instanceof GenerationAttemptError)) throw error;
+      lastError = error;
+      lastDetail = (error as GenerationAttemptError).detail;
+      logger.warn('AI assessment generation attempt produced nothing usable', {
+        attempt,
+        maxAttempts,
+        detail: lastDetail,
+      });
+    }
+  }
+
+  throw new Error(lastError?.message ?? 'AI assessment generation failed. Please try again.');
 }

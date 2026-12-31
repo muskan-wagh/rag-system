@@ -6,20 +6,55 @@ type EventHandler = (payload: Record<string, unknown>) => void
 
 const listeners = new Map<string, Set<EventHandler>>()
 
+export const PRODUCTION_API_FALLBACK = "https://rag-system-lcwf.onrender.com"
+
+const LOCAL_HOSTS = new Set(["localhost:3000", "127.0.0.1:3000"])
+const LOCAL_WS_URL = "ws://localhost:8080/ws"
+
+/**
+ * Resolve the WebSocket endpoint of the backend. Pure — exported for tests.
+ *
+ * The `/ws` upgrade is served by the Express server on Render. It is NOT part
+ * of the Next.js rewrite (which only proxies `/api/:path*`), so a browser can
+ * never reach it through the Vercel origin. Falling back to
+ * `window.location.host` therefore pointed production at
+ * `wss://hirestack-vert.vercel.app/ws`, which 404s — the socket never opened,
+ * so live-coding, assessment-run and progress events silently stopped
+ * arriving for every deployed user.
+ *
+ * Resolution order:
+ *   1. `NEXT_PUBLIC_API_URL` — set this in Vercel. Authoritative.
+ *   2. localhost dev → the local backend.
+ *   3. production → `NEXT_PUBLIC_API_FALLBACK_ORIGIN`, then the known
+ *      production backend. NEVER the page origin.
+ */
+export function resolveWsUrl(input: {
+  apiUrl?: string
+  fallbackOrigin?: string
+  pageHost: string
+}): string {
+  const proto = (origin: string) => (origin.startsWith("https") ? "wss:" : "ws:")
+  const hostOnly = (origin: string) => origin.replace(/^https?:\/\//, "").replace(/\/+$/, "")
+
+  const configured = input.apiUrl?.trim()
+  if (configured) return `${proto(configured)}//${hostOnly(configured)}/ws`
+
+  if (LOCAL_HOSTS.has(input.pageHost)) return LOCAL_WS_URL
+
+  // Deployed: the API is on a different origin, so point at it directly.
+  // next.config.ts applies the identical fallback for the /api rewrite, so
+  // the HTTP and WebSocket halves of the backend never disagree.
+  const fallback = input.fallbackOrigin?.trim() || PRODUCTION_API_FALLBACK
+  return `${proto(fallback)}//${hostOnly(fallback)}/ws`
+}
+
 function getWsUrl(): string {
   if (typeof window === "undefined") return ""
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL
-  if (apiUrl) {
-    const host = apiUrl.replace(/^https?:\/\//, "").replace(/\/+$/, "")
-    const proto = apiUrl.startsWith("https") ? "wss:" : "ws:"
-    return `${proto}//${host}/ws`
-  }
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:"
-  const host = window.location.host
-  if (host === "localhost:3000" || host === "127.0.0.1:3000") {
-    return `${proto}//localhost:8080/ws`
-  }
-  return `${proto}//${host}/ws`
+  return resolveWsUrl({
+    apiUrl: process.env.NEXT_PUBLIC_API_URL,
+    fallbackOrigin: process.env.NEXT_PUBLIC_API_FALLBACK_ORIGIN,
+    pageHost: window.location.host,
+  })
 }
 
 let ws: WebSocket | null = null

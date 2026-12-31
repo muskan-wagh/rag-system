@@ -517,6 +517,12 @@ export interface WorkspaceCounts {
   invited: number
   inProgress: number
   completed: number
+  /** Completed attempts whose stored `passed` flag is true. */
+  passed: number
+  /** Completed attempts whose stored `passed` flag is false. */
+  failedAssessment: number
+  /** Completed, graded, no recruiter decision recorded yet. */
+  awaitingReview: number
   expired: number
   failed: number
 }
@@ -536,6 +542,12 @@ export interface WorkspaceAssessmentSummary {
 }
 
 export interface WorkspacePayload {
+  /** True when `pipeline` is one page and the job holds more applications. */
+  pipelineTruncated: boolean
+  /** Applications actually returned in `pipeline`. */
+  pipelineLoaded: number
+  /** Exact total applications on the job (counted in SQL, not derived). */
+  pipelineTotal: number
   job: {
     id: string
     title: string

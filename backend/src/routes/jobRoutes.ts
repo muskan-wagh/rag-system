@@ -20,7 +20,7 @@ import {
   updateAutomationHandler,
   applicationContextHandler,
 } from '@/controllers/workspaceController';
-import { validate, createJobSchema, jobConfigSchema, jobIdParamSchema } from '@/middleware/validate';
+import { validate, createJobSchema, jobConfigSchema, jobIdParamSchema, updateJobStatusSchema } from '@/middleware/validate';
 
 /**
  * Jobs router.
@@ -44,7 +44,15 @@ router.get('/', listJobsHandler);
 router.post('/', validate(createJobSchema), createJobHandler);
 
 // ── job lifecycle ────────────────────────────────────────────────────────────
-router.patch('/:jobId/status', validate(jobIdParamSchema, 'params'), setJobStatusHandler);
+// Body is validated BEFORE the handler runs, so a legacy value like
+// 'draft' is rejected with a 400 naming the allowed values instead of
+// reaching the DB and failing a CHECK constraint as a 500.
+router.patch(
+  '/:jobId/status',
+  validate(jobIdParamSchema, 'params'),
+  validate(updateJobStatusSchema),
+  setJobStatusHandler,
+);
 router.patch('/:jobId/automation', validate(jobIdParamSchema, 'params'), updateAutomationHandler);
 
 // ── workspace ────────────────────────────────────────────────────────────────

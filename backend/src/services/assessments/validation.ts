@@ -12,6 +12,24 @@ export function isQuestionType(value: unknown): value is AssessmentQuestionType 
   return typeof value === 'string' && (QUESTION_TYPES as readonly string[]).includes(value);
 }
 
+/**
+ * Coerce an incoming type to the canonical vocabulary, tolerating case and
+ * padding. Returns `null` for anything unsupported so callers can reject it
+ * explicitly rather than persisting a value the schema cannot represent.
+ */
+export function normalizeQuestionType(value: unknown): AssessmentQuestionType | null {
+  if (typeof value !== 'string') return null;
+  const candidate = value.trim().toLowerCase();
+  if ((QUESTION_TYPES as readonly string[]).includes(candidate)) {
+    return candidate as AssessmentQuestionType;
+  }
+  // Legacy aliases seen in pre-20261001 rows and in older AI output.
+  if (candidate === 'multiple_choice' || candidate === 'multiple-choice') return 'mcq';
+  if (candidate === 'code') return 'coding';
+  if (candidate === 'descriptive' || candidate === 'long_answer') return 'subjective';
+  return null;
+}
+
 export interface McqOption {
   id: string;
   text: string;

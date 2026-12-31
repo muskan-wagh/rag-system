@@ -41,17 +41,45 @@
 --
 -- IDEMPOTENT: safe on a fresh database and on a repaired one. Re-running is a
 -- no-op apart from re-syncing drifted rows.
+--
+-- POST-APPLICATION HARDENING
+-- --------------------------
+-- On a database bootstrapped from `supabase_setup.sql`, `assessment_questions`
+-- is created WITHOUT the legacy `question_type` column at all (that file only
+-- defines the canonical `type`). Statements 1 and 2 below would then abort
+-- with `column "question_type" does not exist` and take the whole migration
+-- run down with them, so they are guarded by a column-existence check.
+--
+-- The guard is a no-op on the database this migration was already applied to
+-- (the column exists there). This migration has NOT been re-run against the
+-- live database.
 -- =============================================================================
 
--- -- 1. Backfill --------------------------------------------------------------
-UPDATE public.assessment_questions
-   SET question_type = type
- WHERE question_type IS NULL
-   AND type IS NOT NULL;
+-- -- 0. Nothing to reconcile when the legacy column was never created ---------
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND table_name = 'assessment_questions'
+       AND column_name = 'question_type'
+  ) THEN
+    RAISE NOTICE 'assessment_questions.question_type absent (fresh install) — nothing to reconcile';
+    RETURN;
+  END IF;
 
--- -- 2. Stop rejecting type-only writes --------------------------------------
-ALTER TABLE public.assessment_questions
-  ALTER COLUMN question_type DROP NOT NULL;
+  -- -- 1. Backfill ------------------------------------------------------------
+  UPDATE public.assessment_questions
+     SET question_type = type
+   WHERE question_type IS NULL
+     AND type IS NOT NULL;
+
+  -- -- 2. Stop rejecting type-only writes -------------------------------------
+  ALTER TABLE public.assessment_questions
+    ALTER COLUMN question_type DROP NOT NULL;
+
+  RAISE NOTICE 'assessment_questions.question_type backfilled and made nullable';
+END $$;
 
 -- -- 3. Keep the legacy column mirroring the canonical one -------------------
 CREATE OR REPLACE FUNCTION public.sync_assessment_question_type()

@@ -10,6 +10,8 @@
  * integration test fails loudly rather than silently passing.
  */
 
+import { randomUUID } from 'crypto';
+
 export type Row = Record<string, unknown>;
 
 export class FakeDb {
@@ -76,6 +78,43 @@ export class FakeDb {
     this.uniqueConstraints[table] = list;
     return this;
   }
+
+  /**
+   * Emulate Postgres column defaults on INSERT.
+   *
+   * The live schema generates `id` via `gen_random_uuid()` and stamps
+   * `created_at`/`updated_at` with `now()`; supabase-js hands those generated
+   * values back after `.insert(...).select(...)`, and production code relies on
+   * that (the assessment generator reads `created.id` and writes it onto every
+   * question). Without this emulation inserts returned id-less rows and the
+   * generator quietly wrote `assessment_id: null` — the fake was less faithful
+   * than the database it doubles.
+   */
+  applyInsertDefaults(table: string, row: Row): Row {
+    const out = { ...row };
+    const now = new Date().toISOString(); // respects vi.useFakeTimers
+    if (out.id === undefined || out.id === null) out.id = randomUUID();
+    if (out.created_at === undefined) out.created_at = now;
+    if (out.updated_at === undefined) out.updated_at = now;
+    for (const [col, def] of Object.entries(this.columnDefaults[table] ?? {})) {
+      if (out[col] === undefined) out[col] = def;
+    }
+    return out;
+  }
+
+  /**
+   * Schema column defaults live code branches on.
+   *
+   * Only columns whose defaults actually gate production logic are emulated —
+   * e.g. `assessments.snapshot_version` is `NOT NULL DEFAULT 0` in migration
+   * 20261010, and optimistic-concurrency publish does
+   * `.update(...).eq('snapshot_version', 0)` on the first publish. A fake that
+   * leaves the column undefined made that verification match zero rows and
+   * report a bogus 409 on the very first publish.
+   */
+  private columnDefaults: Record<string, Record<string, unknown>> = {
+    assessments: { snapshot_version: 0 },
+  };
 
   /** First row of `table` that violates any declared UNIQUE constraint. */
   private findUniqueViolation(table: string, row: Row): boolean {
@@ -171,7 +210,14 @@ export function makeClient(db: FakeDb, rpcs: Record<string, (args: Record<string
             : { data: rows, error: null };
         }
         case 'insert': {
-          const list = Array.isArray(payload) ? payload : [payload];
+          // Postgres assigns DEFAULT-generated columns on insert (uuid `id`,
+          // `created_at`/`updated_at` timestamps). supabase-js returns the
+          // full row from `.insert(...).select()`, so the fake must emulate
+          // the defaults: live code reads the id back (e.g. it creates an
+          // assessment row and then points questions at `created.id`).
+          const list = (Array.isArray(payload) ? payload : [payload]).map((r) =>
+            db.applyInsertDefaults(table, r),
+          );
           const duplicate = list.find((r) => db.findUniqueViolation(table, r));
           if (duplicate) {
             db.writes.push(table);
@@ -238,16 +284,13 @@ export function makeClient(db: FakeDb, rpcs: Record<string, (args: Record<string
             };
             break;
           } else {
-            const stored = { ...row };
-            if (stored.id === undefined && !cols.includes('id')) {
-              // Real Postgres assigns a generated PK; downstream code assumes
-              // an id exists on inserted rows.
-              stored.id = `gen-${table}-${db.rows(table).length + 1}`;
-            }
+            // Real Postgres assigns generated columns (PK, timestamps); downstream
+            // code assumes an id exists on inserted rows.
+            const stored = db.applyInsertDefaults(table, row);
             db.rows(table).push(stored);
             created.push(stored);
           }
-          db.inserted[table].push({ ...row });
+          db.inserted[table].push(db.applyInsertDefaults(table, row));
         }
         db.writes.push(table);
         if (failure) return { data: null, error: failure };
@@ -313,15 +356,21 @@ export function makeClient(db: FakeDb, rpcs: Record<string, (args: Record<string
       // `.insert(...).select().single()` and `.upsert(...).select().maybeSingle()`
       // are the two patterns production code uses everywhere, so both must run
       // the pending write before resolving.
+      //
+      // The error is PROPAGATED, not dropped. supabase-js returns the PostgREST
+      // error from these overrides, and production code branches on it (23505
+      // race recovery, 23514 constraint reporting). Swallowing it here meant
+      // error-path tests passed vacuously — an idempotency test would "pass"
+      // while the code under test had actually failed.
       single: () => {
         const res = execute();
         const data = Array.isArray(res.data) ? (res.data[0] ?? null) : res.data;
-        return Promise.resolve({ data, error: null });
+        return Promise.resolve({ data: res.error ? null : data, error: res.error });
       },
       maybeSingle: () => {
         const res = execute();
         const data = Array.isArray(res.data) ? (res.data[0] ?? null) : res.data;
-        return Promise.resolve({ data, error: null });
+        return Promise.resolve({ data: res.error ? null : data, error: res.error });
       },
       then: (res: (v: unknown) => unknown, rej?: (e: unknown) => unknown) => {
         return Promise.resolve(execute()).then(res, rej);

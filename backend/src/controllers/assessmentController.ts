@@ -16,6 +16,7 @@ import {
   normalizeMcqOptions,
   questionTotals,
   isQuestionType,
+  normalizeQuestionType,
 } from '@/services/assessments/validation';
 import {
   generateInviteToken,
@@ -126,6 +127,48 @@ function toNull(value: unknown): string | null {
 
 function toText(value: unknown, fallback = ''): string {
   return typeof value === 'string' ? value : fallback;
+}
+
+/**
+ * Columns that carry a question's TYPE.
+ *
+ * `assessment_questions` carries BOTH:
+ *   • `type`          — canonical. Added by 20261001, written by every code
+ *                       path in this repository, and the column the publish
+ *                       snapshot, the candidate runner and scoring read.
+ *   • `question_type` — legacy. It predates this repository and was declared
+ *                       NOT NULL on the live database, so an insert that omits
+ *                       it fails with
+ *                         23502: null value in column "question_type"
+ *                       even though the insert named `type`.
+ *
+ * Migration 20261014 drops that NOT NULL and installs a trigger that mirrors
+ * `type` into `question_type`. The trigger is a convenience for legacy
+ * readers, NOT something correctness should depend on: a database restored
+ * from a pre-20261014 backup, or a fresh install that never ran the trigger,
+ * would reject every question insert again.
+ *
+ * So every write path in this file writes BOTH columns explicitly. `type`
+ * stays the single source of truth — `question_type` is a write-through
+ * compatibility mirror, never read back for decisions.
+ *
+ * `normalizeQuestionType` maps to the four supported types so a legacy or
+ * uppercase value can never be written into either column.
+ */
+function questionTypeColumns(type: string): { type: string; question_type: string } {
+  const normalized = normalizeQuestionType(type);
+  if (!normalized) {
+    // Every caller runs `validateQuestion` (or is fed a value the generation
+    // service already validated) before reaching this point, so this is a
+    // guard against a new caller, not an expected path. Fail loudly rather
+    // than persisting a value the legacy column cannot represent.
+    throw new AppError(
+      `Unsupported question type "${String(type)}". Expected one of: mcq, coding, sql, subjective.`,
+      400,
+      ErrorCodes.VALIDATION_ERROR,
+    );
+  }
+  return { type: normalized, question_type: normalized };
 }
 
 // ---------- ownership guards (404 for missing OR not-owned: no leakage) ----------
@@ -268,10 +311,11 @@ export const listJobsHandler = asyncHandler(async (req: Request, res: Response) 
 
 export const createJobHandler = asyncHandler(async (req: Request, res: Response) => {
   const recruiterId = req.recruiter?.id as string;
-  const { title, description, upload_session_id: uploadSessionId } = req.body as {
+  const { title, description, upload_session_id: uploadSessionId, status } = req.body as {
     title?: string;
     description?: string;
     upload_session_id?: string;
+    status?: string;
   };
   const supabase = getSupabaseClient();
 
@@ -300,11 +344,24 @@ export const createJobHandler = asyncHandler(async (req: Request, res: Response)
       // carries the legacy default ('draft'), which `jobs_status_check`
       // rejects — so an insert that omits `status` fails with a 23514 and job
       // creation is dead. See migrations/20261013_job_status_default.sql.
-      status: JOB_STATUS.OPEN,
+      // `createJobSchema` has already restricted `status` to the canonical
+      // vocabulary, so this value is always one of open|closed.
+      status: status === JOB_STATUS.CLOSED ? JOB_STATUS.CLOSED : JOB_STATUS.OPEN,
     })
-    .select('id, title, description, upload_session_id, created_at')
+    .select('id, title, description, upload_session_id, created_at, status')
     .single();
   if (error || !data) {
+    // 23514 is the exact failure this handler's explicit `status` prevents.
+    // Surface it as an actionable message rather than an opaque 500, so a
+    // database that has NOT yet had 20261013 applied is diagnosable from the
+    // API response instead of only from server logs.
+    if (error?.code === '23514') {
+      throw new AppError(
+        'This database still carries the legacy jobs.status default. Apply migrations/20261013_job_status_default.sql, then retry.',
+        500,
+        ErrorCodes.DATABASE_ERROR,
+      );
+    }
     throw new AppError(`Failed to create job: ${error?.message}`, 500, ErrorCodes.DATABASE_ERROR);
   }
   res.status(201).json({ success: true, data });
@@ -709,7 +766,8 @@ export const addQuestionHandler = asyncHandler(async (req: Request, res: Respons
     .from('assessment_questions')
     .insert({
       assessment_id: assessmentId,
-      type: questionType,
+      // Writes BOTH type columns — see questionTypeColumns.
+      ...questionTypeColumns(questionType),
       position,
       title: toText(body.title),
       prompt: String(body.prompt || '').trim(),
@@ -721,6 +779,15 @@ export const addQuestionHandler = asyncHandler(async (req: Request, res: Respons
     .select('*')
     .single();
   if (error || !data) {
+    // 23502 here means the legacy `question_type` NOT NULL is back (a
+    // pre-20261014 restore). Name it instead of returning an opaque 500.
+    if (error?.code === '23502') {
+      throw new AppError(
+        'Failed to add question: the legacy assessment_questions.question_type column is NOT NULL. Apply migrations/20261014_assessment_question_type.sql, then retry.',
+        500,
+        ErrorCodes.DATABASE_ERROR,
+      );
+    }
     throw new AppError(`Failed to add question: ${error?.message}`, 500, ErrorCodes.DATABASE_ERROR);
   }
   broadcast('assessment:updated', { assessmentId });
@@ -778,7 +845,8 @@ export const updateQuestionHandler = asyncHandler(async (req: Request, res: Resp
   const { data, error } = await supabase
     .from('assessment_questions')
     .update({
-      type: mergedType,
+      // Writes BOTH type columns — see questionTypeColumns.
+      ...questionTypeColumns(mergedType),
       title: toText(merged.title),
       prompt: String(merged.prompt || '').trim(),
       payload: buildQuestionPayload(mergedType, merged.payload),
@@ -854,7 +922,8 @@ export const duplicateQuestionHandler = asyncHandler(async (req: Request, res: R
     .from('assessment_questions')
     .insert({
       assessment_id: assessmentId,
-      type: row.type,
+      // Writes BOTH type columns — see questionTypeColumns.
+      ...questionTypeColumns(row.type),
       position,
       title: row.title ? `${row.title} (copy)` : '',
       prompt: row.prompt,
@@ -1118,9 +1187,32 @@ export const createInvitesHandler = asyncHandler(async (req: Request, res: Respo
   // Previously this handler only checked ownership, so anyone the recruiter
   // happened to have in their candidate pool could be invited. Eligibility is
   // now exactly "a recruiter put this person at Shortlisted on this job".
+  //
+  // The existing-invite check runs FIRST: issuing the invitation moves the
+  // application from `Shortlisted` into `Assessment` (below), so a repeated
+  // click cannot pass the shortlist gate — and previously it instead bounced
+  // with a confusing 409 meaning "Shortlist them first" while the candidate was
+  // already holding an invitation. Skipping already-invited candidates before
+  // the gate makes the skip path real instead of dead code.
+  const { data: existingInvites } = await supabase
+    .from('assessment_invites')
+    .select('candidate_id, status')
+    .eq('assessment_id', assessmentId)
+    .in('candidate_id', candidateIds);
+  const existingByCandidate = new Map(
+    ((existingInvites || []) as Array<{ candidate_id: string; status: string }>).map((i) => [i.candidate_id, i.status]),
+  );
+  const alreadyInvitedIds = candidateIds.filter(
+    (id) => existingByCandidate.has(id) && existingByCandidate.get(id) !== 'revoked',
+  );
+
   if (assessment.job_id) {
     const ineligible: Array<{ candidateId: string; reason: string }> = [];
     for (const candidateId of candidateIds) {
+      // An active invitation already exists for this candidate on this
+      // assessment — creating a second is both impossible (UNIQUE) and wrong
+      // (would double-email). Report it as a skip, not as ineligibility.
+      if (alreadyInvitedIds.includes(candidateId)) continue;
       const permission = await canSendAssessmentTo(recruiterId, assessment.job_id, candidateId);
       const application = await getApplicationRecord(assessment.job_id, candidateId);
       if (!permission.allowed) {
@@ -1149,15 +1241,6 @@ export const createInvitesHandler = asyncHandler(async (req: Request, res: Respo
     }
   }
 
-  const { data: existingInvites } = await supabase
-    .from('assessment_invites')
-    .select('candidate_id, status')
-    .eq('assessment_id', assessmentId)
-    .in('candidate_id', candidateIds);
-  const existingByCandidate = new Map(
-    ((existingInvites || []) as Array<{ candidate_id: string; status: string }>).map((i) => [i.candidate_id, i.status]),
-  );
-
   // A revoked invite is dead by recruiter action — re-inviting replaces it
   // with a fresh token instead of resurrecting the old link.
   const revokedIds = candidateIds.filter((id) => existingByCandidate.get(id) === 'revoked');
@@ -1170,7 +1253,7 @@ export const createInvitesHandler = asyncHandler(async (req: Request, res: Respo
     for (const id of revokedIds) existingByCandidate.delete(id);
   }
 
-  const skippedAlreadyInvited = candidateIds.filter((id) => existingByCandidate.has(id));
+  const skippedAlreadyInvited = alreadyInvitedIds.filter((id) => existingByCandidate.has(id));
   const freshIds = candidateIds.filter((id) => !existingByCandidate.has(id));
 
   const skippedMissingEmail = freshIds.filter((id) => !(owned.get(id)?.email || '').trim());
@@ -1633,7 +1716,10 @@ async function insertGeneratedQuestions(
   const supabase = getSupabaseClient();
   const rows = questions.map((q, index) => ({
     assessment_id: assessmentId,
-    type: q.type,
+    // Writes BOTH type columns — see questionTypeColumns. This is the path
+    // that used to fail with 23502 on the live database, which is why AI
+    // generation produced valid questions and then discarded them.
+    ...questionTypeColumns(q.type),
     position: startPosition + index,
     title: q.title,
     prompt: q.prompt,
@@ -1741,12 +1827,27 @@ export const generateAssessmentHandler = asyncHandler(async (req: Request, res: 
     recruiterId,
     actionType: 'assessment_generated',
     description: `AI generated ${saved.length} draft questions for "${title}"`,
-    metadata: { assessmentId, jobId, model: generated.model, dropped: generated.dropped },
+    metadata: {
+      assessmentId,
+      jobId,
+      model: generated.model,
+      dropped: generated.dropped,
+      attempts: generated.attempts,
+    },
   }).catch(() => {});
 
   res.status(201).json({
     success: true,
-    data: { assessmentId, questions: saved, model: generated.model, dropped: generated.dropped },
+    data: {
+      assessmentId,
+      questions: saved,
+      model: generated.model,
+      // Surfaced so the UI can explain a short batch instead of silently
+      // showing fewer questions than were requested.
+      dropped: generated.dropped,
+      warnings: generated.warnings,
+      attempts: generated.attempts,
+    },
   });
 });
 
@@ -1799,7 +1900,9 @@ export const regenerateQuestionHandler = asyncHandler(async (req: Request, res: 
   const { data: updated, error } = await supabase
     .from('assessment_questions')
     .update({
-      type: fresh.type,
+      // Writes BOTH type columns — see questionTypeColumns. Regeneration can
+      // change the question type, so the legacy mirror must move with it.
+      ...questionTypeColumns(fresh.type),
       title: fresh.title,
       prompt: fresh.prompt,
       payload: fresh.payload,

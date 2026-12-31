@@ -4,7 +4,7 @@ import { ErrorCodes } from '@/middleware/errorCodes';
 import { requireOwnedJob, type JobLifecycleRecord } from './jobLifecycleService';
 import { requireOwnedJobAndCandidate, getApplicationRecord } from './applicationService';
 import { readScreening } from './shortlistService';
-import { normalizeStage, type PipelineStage, type StageOutcome } from './stageTypes';
+import { normalizeStage, PIPELINE_STAGES, STAGE_OUTCOMES, type PipelineStage, type StageOutcome } from './stageTypes';
 
 /**
  * The job-scoped recruitment workspace.
@@ -105,6 +105,12 @@ export interface WorkspaceCounts {
   invited: number;
   inProgress: number;
   completed: number;
+  /** Completed attempts whose stored `passed` flag is true. */
+  passed: number;
+  /** Completed attempts whose stored `passed` flag is false. */
+  failedAssessment: number;
+  /** Completed, graded, and no recruiter decision recorded yet. */
+  awaitingReview: number;
   expired: number;
   failed: number;
 }
@@ -120,6 +126,12 @@ export interface WorkspacePayload {
   counts: WorkspaceCounts;
   /** Job-scoped, job-filtered pipeline. */
   pipeline: WorkspaceCandidateRow[];
+  /** True when `pipeline` is a page and the job holds more applications. */
+  pipelineTruncated: boolean;
+  /** Applications actually returned in `pipeline`. */
+  pipelineLoaded: number;
+  /** Total applications on the job (exact, unpaged). */
+  pipelineTotal: number;
   assessments: Array<{
     id: string;
     name: string;
@@ -156,6 +168,9 @@ function emptyCounts(): WorkspaceCounts {
     invited: 0,
     inProgress: 0,
     completed: 0,
+    passed: 0,
+    failedAssessment: 0,
+    awaitingReview: 0,
     expired: 0,
     failed: 0,
   };
@@ -204,6 +219,43 @@ function deriveAssessmentState(input: {
 }
 
 /**
+ * Exact per-stage application counts for a job, straight from
+ * `job_applications`.
+ *
+ * The pipeline rows below are paged (a workspace must stay responsive on a
+ * job with thousands of applicants), so counting those rows would silently
+ * under-report the moment a job exceeds the page size — the dashboard would
+ * claim "12 shortlisted" while the database holds 340. These are
+ * `count: 'exact', head: true` queries: no rows transferred, no page-size
+ * ceiling, one request per canonical stage plus the outcome stages.
+ *
+ * Falls back to an empty map on error; `loadWorkspace` then keeps its
+ * page-derived counts rather than failing the whole workspace.
+ */
+async function countApplicationsByStage(
+  jobId: string,
+): Promise<Map<string, number> | null> {
+  const supabase = getSupabaseClient();
+  const stages: readonly string[] = [...PIPELINE_STAGES, ...STAGE_OUTCOMES];
+  try {
+    const results = await Promise.all(
+      stages.map(async (stage) => {
+        const { count, error } = await supabase
+          .from('job_applications')
+          .select('id', { count: 'exact', head: true })
+          .eq('job_id', jobId)
+          .eq('current_stage', stage);
+        return error ? null : [stage, count ?? 0] as const;
+      }),
+    );
+    if (results.some((r) => r === null)) return null;
+    return new Map(results.filter((r): r is readonly [string, number] => r !== null));
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Load the complete workspace for one job.
  *
  * The recruiter must own the job. A job with no applications still returns a
@@ -238,16 +290,24 @@ export async function loadWorkspace(input: {
   const applicationIds = rows.map((r) => String(r.id));
   const candidateIds = rows.map((r) => String(r.candidate_id));
 
+  // Exact, unpaged stage counts. `null` means the count queries failed and the
+  // caller should keep deriving counts from the paged rows instead.
+  const exactStageCounts = await countApplicationsByStage(input.jobId);
+  const isTruncated = exactStageCounts === null ? false : rows.length >= limit;
+
   if (candidateIds.length === 0) {
     return {
       job: {
         ...job,
         assessmentCount: await countAssessments(input.jobId),
-        publishedAssessmentCount: 0,
+        publishedAssessmentCount: await countPublishedAssessments(input.jobId),
         shortlistedCount: 0,
       },
       counts: emptyCounts(),
       pipeline: [],
+      pipelineTruncated: false,
+      pipelineLoaded: 0,
+      pipelineTotal: 0,
       assessments: await listJobAssessments(input.jobId),
       readOnly: job.status === 'closed',
       invitesAllowedWhenClosed: job.progression_config?.allow_invites_when_closed === true,
@@ -382,6 +442,21 @@ export async function loadWorkspace(input: {
     bumpStageCount(counts, stage);
     bumpAssessmentCount(counts, state, stage);
 
+    // Pass/fail and review-pending come from the stored attempt verdict, never
+    // recomputed here. A recruiter who has already advanced a passed candidate
+    // to Technical Round must not still see them in "awaiting review", hence
+    // the stage guard.
+    if (state === 'completed' && attempt?.passed !== null && attempt?.passed !== undefined) {
+      if (attempt.passed) {
+        counts.passed += 1;
+      } else {
+        counts.failedAssessment += 1;
+      }
+      if (stage === 'Assessment' || stage === 'Shortlisted') {
+        counts.awaitingReview += 1;
+      }
+    }
+
     const interview = interviewByCandidate.get(candidateId);
 
     pipeline.push({
@@ -469,15 +544,43 @@ export async function loadWorkspace(input: {
     invitesPerAssessment.set(key, (invitesPerAssessment.get(key) ?? 0) + 1);
   }
 
+  // Stage counts derived from the paged rows are only trustworthy while the
+  // page holds the whole job. Once it does not, the exact per-stage counts
+  // above are authoritative. The assessment sub-counts stay page-derived —
+  // they describe the candidates in view, and the UI labels them as such.
+  if (exactStageCounts) {
+    counts.applied = exactStageCounts.get('Applied') ?? 0;
+    counts.screening = exactStageCounts.get('Screening') ?? 0;
+    counts.shortlisted = exactStageCounts.get('Shortlisted') ?? 0;
+    counts.assessment = exactStageCounts.get('Assessment') ?? 0;
+    counts.technicalRound = exactStageCounts.get('Technical Round') ?? 0;
+    counts.interview = exactStageCounts.get('Interview') ?? 0;
+    counts.finalDecision = exactStageCounts.get('Final Decision') ?? 0;
+    counts.hired = exactStageCounts.get('Hired') ?? 0;
+    counts.rejected =
+      (exactStageCounts.get('Rejected') ?? 0) +
+      (exactStageCounts.get('Withdrawn') ?? 0);
+    counts.hold = exactStageCounts.get('Hold') ?? 0;
+  }
+
   return {
     job: {
       ...job,
       assessmentCount: assessments.length,
       publishedAssessmentCount: assessments.filter((a) => String(a.status) === 'published').length,
-      shortlistedCount: counts.shortlisted,
+      shortlistedCount: exactStageCounts
+        ? (exactStageCounts.get('Shortlisted') ?? 0)
+        : counts.shortlisted,
     },
     counts,
     pipeline,
+    // Tells the UI the visible list is a page, not the whole job, so it can
+    // say "showing 500 of N" instead of implying it rendered everything.
+    pipelineTruncated: isTruncated,
+    pipelineLoaded: rows.length,
+    pipelineTotal: exactStageCounts
+      ? [...exactStageCounts.values()].reduce((a, b) => a + b, 0)
+      : rows.length,
     assessments: assessments.map((a) => {
       const id = String(a.id);
       const totals = questionTotals.get(id) ?? { count: 0, marks: 0 };
@@ -756,6 +859,21 @@ async function countAssessments(jobId: string): Promise<number> {
     .from('assessments')
     .select('id', { count: 'exact', head: true })
     .eq('job_id', jobId);
+  return count ?? 0;
+}
+
+/**
+ * Exact published-assessment count. The empty-pipeline branch of
+ * `loadWorkspace` previously hardcoded 0 here, which showed a recruiter
+ * "0 published" for a job whose only assessment WAS published — the count
+ * contradicted the assessment list rendered right beside it.
+ */
+async function countPublishedAssessments(jobId: string): Promise<number> {
+  const { count } = await getSupabaseClient()
+    .from('assessments')
+    .select('id', { count: 'exact', head: true })
+    .eq('job_id', jobId)
+    .eq('status', 'published');
   return count ?? 0;
 }
 

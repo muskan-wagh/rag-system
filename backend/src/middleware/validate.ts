@@ -177,10 +177,35 @@ const assessmentFieldsSchema = z.object({
   available_until: z.string().max(100).optional(),
 });
 
+/**
+ * Job lifecycle status vocabulary.
+ *
+ * `jobs.status` is constrained by `jobs_status_check` to exactly these two
+ * values (migration 20261013). The legacy default this database carried —
+ * 'draft' — violated that constraint and made every `POST /api/jobs` fail
+ * with a 23514. Keeping the enum here means the API rejects a bad status with
+ * a 400 and a readable message instead of a 23514 surfacing as a 500.
+ *
+ * NB: this is the JOB lifecycle (open | closed) and is deliberately separate
+ * from the ASSESSMENT lifecycle (draft | published) — they are different
+ * state machines on different tables.
+ */
+export const jobStatusEnum = z.enum(['open', 'closed']);
+
 export const createJobSchema = z.object({
   title: z.string().min(1, 'Job title is required').max(200),
   description: z.string().max(5000).optional().default(''),
   upload_session_id: z.string().min(1).optional(),
+  /**
+   * Optional at the API surface for backwards compatibility, but when
+   * supplied it MUST be in the canonical vocabulary. New jobs default to
+   * 'open' server-side — the recruiter never has to pass it.
+   */
+  status: jobStatusEnum.optional(),
+});
+
+export const updateJobStatusSchema = z.object({
+  status: jobStatusEnum,
 });
 
 export const createAssessmentSchema = assessmentFieldsSchema.extend({
@@ -245,9 +270,19 @@ export const generateAssessmentSchema = z.object({
   skills: z.array(z.string().max(100)).max(30).optional(),
 });
 
-export const regenerateQuestionSchema = z.object({
-  type: questionTypeEnum.optional(),
-});
+/**
+ * Regeneration is a "replace this question with a fresh one" action, so an
+ * empty body is legitimate — the existing question's type is the default.
+ * `express.json()` leaves `req.body` undefined for a bodyless POST, so the
+ * object must default rather than reject, otherwise the no-op regenerate
+ * returns 400 before the handler ever runs.
+ */
+export const regenerateQuestionSchema = z
+  .object({
+    type: questionTypeEnum.optional(),
+  })
+  .optional()
+  .default({});
 
 // Per-job progression config: recruiter-controlled toggles only.
 const progressionConfigSchema = z.object({
@@ -257,6 +292,13 @@ const progressionConfigSchema = z.object({
   hr_to_offer: z.boolean().optional(),
   assessment_auto_invite: z.boolean().optional(),
   interview_auto_invite: z.boolean().optional(),
+  /**
+   * Explicit override letting a recruiter keep sending invitations for a
+   * CLOSED job. It exists in DEFAULT_PROGRESSION_CONFIG (and in the DB), so
+   * it must be settable here too — otherwise `mergeProgressionConfig` silently
+   * drops it and the recruiter can never enable it through the API.
+   */
+  allow_invites_when_closed: z.boolean().optional(),
 });
 
 export const jobConfigSchema = z.union([
