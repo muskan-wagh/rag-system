@@ -75,7 +75,13 @@ export function createApiClient(getToken: () => Promise<string | null>) {
   return {
     searchCandidates: (jdText: string, limit = 20, filters?: SearchFilters) =>
       withAuth((a) =>
-        request<{ results: RankingResult[]; query: ParsedJD }>(
+        request<{
+          results: RankingResult[]
+          query: ParsedJD
+          /** True when the vector index was unavailable and results came from keyword/skill fallback. */
+          degraded?: boolean
+          degradedReason?: "semantic_index_unavailable" | "semantic_search_error"
+        }>(
           "/candidates/search",
           { method: "POST", body: JSON.stringify({ jdText, limit, filters }) },
           a,

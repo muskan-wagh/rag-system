@@ -3,8 +3,13 @@ import { Request, Response } from 'express';
 import { asyncHandler } from '@/utils/asyncHandler';
 import { parseJD } from '@/services/llm/parseJD';
 import { generateEmbedding } from '@/services/embedding';
-import { searchByEmbedding } from '@/services/qdrant/searchCandidates';
-import { retrieveCandidateByIds, retrieveCandidateVector } from '@/services/qdrant/retrieveCandidates';
+import {
+  searchByEmbedding,
+  retrieveCandidateByIds,
+  retrieveCandidateVector,
+  isVectorStoreAvailable,
+} from '@/services/vector';
+import { searchCandidatesFromSupabase } from '@/services/qdrant/supabaseFallbackSearch';
 import { rankCandidates } from '@/services/ranking/finalRanker';
 import { compareCandidates } from '@/services/llm/compareCandidates';
 import { generateScreeningQuestions } from '@/services/llm/screeningQuestions';
@@ -66,25 +71,54 @@ export const searchCandidatesHandler = asyncHandler(async (req: Request, res: Re
     return;
   }
 
+  const actualLimit = limit > 100 ? 100 : limit;
+  // Over-fetch a little so ranking + pagination have headroom.
+  const fetchLimit = actualLimit + 20;
+  const offset = (page - 1) * actualLimit;
+  const recruiterId = req.recruiter?.id as string | undefined;
+
+  // The vector index is an enhancement, not a source of truth. Probe once
+  // (cached for 30s) so a deleted/paused cluster doesn't make every search
+  // wait for its connection timeout. When it is down — or a search still
+  // fails despite a healthy probe — fall back to recruiter-scoped Supabase
+  // keyword/skill ranking instead of returning a 500.
+  const vectorUp = await isVectorStoreAvailable();
   const [jd, embedding] = await Promise.all([
     parseJD(jdText),
-    generateEmbedding(jdText),
+    vectorUp ? generateEmbedding(jdText) : Promise.resolve([] as number[]),
   ]);
 
-  const actualLimit = limit > 100 ? 100 : limit;
-  const qdrantLimit = actualLimit + 20;
-  const offset = (page - 1) * actualLimit;
-  const rawResults = await searchByEmbedding(embedding, qdrantLimit, filters, offset);
+  let rawResults: import('@/services/vector').VectorSearchHit[] = [];
+  let degraded = false;
+  let degradedReason: 'semantic_index_unavailable' | 'semantic_search_error' | undefined;
+
+  if (vectorUp) {
+    try {
+      rawResults = await searchByEmbedding(embedding, fetchLimit, filters, offset);
+    } catch (err) {
+      degraded = true;
+      degradedReason = 'semantic_search_error';
+      logger.warn('Semantic candidate search failed — falling back to Supabase keyword search', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      rawResults = await searchCandidatesFromSupabase({ recruiterId: recruiterId ?? '', filters, limit: fetchLimit, offset });
+    }
+  } else {
+    degraded = true;
+    degradedReason = 'semantic_index_unavailable';
+    rawResults = await searchCandidatesFromSupabase({ recruiterId: recruiterId ?? '', filters, limit: fetchLimit, offset });
+  }
 
   const total = rawResults.length;
   const totalPages = Math.max(1, Math.ceil(total / actualLimit));
 
-  const data: { results: import('@/types').RankingResult[]; query: import('@/types').ParsedJD; explanations?: Record<string, unknown>; total: number; page: number; totalPages: number } = {
+  const data: { results: import('@/types').RankingResult[]; query: import('@/types').ParsedJD; explanations?: Record<string, unknown>; total: number; page: number; totalPages: number; degraded?: boolean; degradedReason?: string } = {
     results: [],
     query: jd,
     total,
     page,
     totalPages,
+    ...(degraded ? { degraded: true, degradedReason } : {}),
   };
 
   if (rawResults.length > 0) {

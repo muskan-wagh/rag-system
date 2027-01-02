@@ -132,6 +132,11 @@ vi.mock('@/services/redis/manager', () => ({
 }));
 vi.mock('@/services/qdrant/client', () => ({
   healthCheck: async () => true,
+  isQdrantAvailable: async () => false, // exercise the Supabase keyword fallback
+  resetQdrantAvailability: () => {},
+  getQdrantClient: () => {
+    throw new Error('Qdrant should not be called in the fallback E2E path');
+  },
   getClient: () => null,
 }));
 
@@ -888,8 +893,11 @@ describe('E2E leg 6 — downstream decisions', () => {
   it('schedules a technical interview from the decision stage', async () => {
     const decision = await post(`/api/jobs/${JOB}/applications/${CAND}/decision`, { decision: 'Technical Round' });
     expect(decision.status, `decision: ${JSON.stringify(decision.body).slice(0, 200)}`).toBe(200);
+    // Compute a future date at runtime — a hardcoded date rots the moment the
+    // system clock passes it (the validator rejects past dates with 400).
+    const futureDate = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     const res = await post(`/api/candidates/${CAND}/interviews`, {
-      scheduledDate: '2026-11-10',
+      scheduledDate: futureDate,
       scheduledTime: '10:00',
       interviewType: 'in_person',
       interviewerName: 'Priya',
@@ -977,5 +985,103 @@ describe('E2E leg 7 — workspace counts match reality exactly', () => {
     expect(Number(data.pipelineTotal)).toBe(5);
     expect(Number(data.pipelineLoaded)).toBeLessThanOrEqual(5);
     expect(data.pipelineTruncated).toBe(false);
+  });
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// LEG 8 — dead vector cluster: candidate search degrades to Supabase keyword
+// ═══════════════════════════════════════════════════════════════════════════
+describe('E2E leg 8 — Qdrant outage resilience', () => {
+  it('returns recruiter-scoped keyword results with degraded=true instead of 500', async () => {
+    // JD parse is LLM-backed; script a minimal parsed JD.
+    scriptedAi.push({
+      title: 'Node.js Engineer',
+      skills: ['Node.js', 'SQL'],
+      experience: { min: 2, max: 5 },
+      education: { level: 'Bachelor', field: 'Computer Science' },
+    });
+
+    // Two skill-bearing owned candidates + one candidate owned by another
+    // recruiter (must never leak through the fallback).
+    db.seed('candidates', [
+      ...(db.rows('candidates') as Array<Record<string, unknown>>),
+      {
+        id: 'cand-search-1', recruiter_id: REC, full_name: 'Katherine Johnson', email: 'kj@example.com',
+        current_status: 'Applied', total_experience_years: 4,
+        parsed_json: { skills: ['Node.js', 'TypeScript', 'SQL'], education: 'Bachelor Computer Science' },
+        raw_resume_text: 'Backend engineer building Node services with PostgreSQL.',
+      },
+      {
+        id: 'cand-search-2', recruiter_id: REC, full_name: 'Linus Torvalds', email: 'lt@example.com',
+        current_status: 'Applied', total_experience_years: 12,
+        parsed_json: { skills: ['C', 'Linux', 'Node.js'], education: 'Master Computer Science' },
+        raw_resume_text: 'Systems engineer, Linux kernel.',
+      },
+      {
+        id: 'cand-foreign', recruiter_id: 'some-other-recruiter', full_name: 'Foreign Owner', email: 'f@example.com',
+        current_status: 'Applied', total_experience_years: 3,
+        parsed_json: { skills: ['Node.js'], education: 'Bachelor' },
+        raw_resume_text: 'Should never appear in this recruiter results.',
+      },
+    ]);
+
+    const res = await post('/api/candidates/search', {
+      jdText: 'Looking for a Node.js engineer with SQL experience',
+      limit: 20,
+      page: 1,
+    });
+
+    expect(res.status, `search: ${JSON.stringify(res.body).slice(0, 400)}`).toBe(200);
+    const data = res.body.data as {
+      results?: Array<{ candidate: { id: string } }>
+      total?: number
+      degraded?: boolean
+      degradedReason?: string
+    };
+    expect(data.degraded).toBe(true);
+    expect(data.degradedReason).toBe('semantic_index_unavailable');
+
+    const ids = (data.results ?? []).map((r) => r.candidate.id);
+    // Owned candidates only — the foreign recruiter's row is excluded.
+    expect(ids).toContain('cand-search-1');
+    expect(ids).toContain('cand-search-2');
+    expect(ids).not.toContain('cand-foreign');
+    // Every returned id belongs to this recruiter (no cross-tenant leak).
+    const ownedIds = new Set(
+      (db.rows('candidates') as Array<Record<string, unknown>>)
+        .filter((c) => c.recruiter_id === REC)
+        .map((c) => String(c.id)),
+    );
+    for (const id of ids) expect(ownedIds.has(id)).toBe(true);
+    expect(data.total).toBe(ids.length);
+  });
+
+  it('still applies skill filters in keyword fallback mode', async () => {
+    scriptedAi.push({ title: 'Designer', skills: ['Figma'], experience: { min: 1, max: 3 }, education: { level: 'Bachelor' } });
+    db.seed('candidates', [
+      ...(db.rows('candidates') as Array<Record<string, unknown>>),
+      {
+        id: 'cand-skill-yes', recruiter_id: REC, full_name: 'Skill Yes', email: 'sy@example.com',
+        current_status: 'Applied', total_experience_years: 2,
+        parsed_json: { skills: ['Figma', 'Design Systems'], education: 'Bachelor' }, raw_resume_text: 'Product designer.',
+      },
+      {
+        id: 'cand-skill-no', recruiter_id: REC, full_name: 'Skill No', email: 'sn@example.com',
+        current_status: 'Applied', total_experience_years: 2,
+        parsed_json: { skills: ['Accounting'], education: 'Bachelor' }, raw_resume_text: 'Accountant.',
+      },
+    ]);
+
+    const res = await post('/api/candidates/search', {
+      jdText: 'Figma designer',
+      limit: 20,
+      filters: { skills: ['Figma'] },
+    });
+    expect(res.status, `filtered search: ${JSON.stringify(res.body).slice(0, 300)}`).toBe(200);
+    const ids = ((res.body.data as { results?: Array<{ candidate: { id: string } }> }).results ?? []).map(
+      (r) => r.candidate.id,
+    );
+    expect(ids).toContain('cand-skill-yes');
+    expect(ids).not.toContain('cand-skill-no');
   });
 });

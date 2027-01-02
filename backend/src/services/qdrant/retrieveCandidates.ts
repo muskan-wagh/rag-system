@@ -4,6 +4,10 @@ import { config } from '@/config';
 import { logger } from '@/utils/logger';
 import { normalizeCandidatePayload } from './normalizePayload';
 import { getSupabaseClient } from '@/services/supabase/client';
+import { candidateFromSupabaseRow } from '@/services/vector/candidateMapping';
+
+// Re-exported so existing imports of the mapper from this module keep working.
+export { candidateFromSupabaseRow };
 
 export async function retrieveCandidateByIds(ids: string[]): Promise<Candidate[]> {
   if (ids.length === 0) return [];
@@ -39,22 +43,7 @@ export async function retrieveCandidateByIds(ids: string[]): Promise<Candidate[]
 
   if (!records || records.length === 0) return qdrantResults;
 
-  const fallbackCandidates: Candidate[] = records.map((r) => {
-    const parsed = r.parsed_json as Record<string, unknown> | null;
-    return {
-      id: r.id,
-      name: r.full_name || r.current_title || 'Unknown',
-      email: r.email || undefined,
-      phone: r.phone || undefined,
-      skills: (parsed?.skills as string[]) || [],
-      experience: r.total_experience_years || 0,
-      education: {
-        level: (parsed && (parsed as any).education_level) || '',
-        field: (parsed && (parsed as any).education_field) || '',
-      },
-      summary: (parsed?.summary as string) || '',
-    };
-  });
+  const fallbackCandidates: Candidate[] = records.map(candidateFromSupabaseRow);
 
   return [...qdrantResults, ...fallbackCandidates];
 }

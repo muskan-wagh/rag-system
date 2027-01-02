@@ -57,6 +57,8 @@ function CandidatesContent() {
   const [showSaveForm, setShowSaveForm] = useState(false)
   const [saveName, setSaveName] = useState("")
   const [saving, setSaving] = useState(false)
+  // Semantic vector index (Qdrant) outage → backend serves keyword fallback.
+  const [searchDegraded, setSearchDegraded] = useState(false)
 
   const jdText = useSearchStore((s) => s.jdText)
   const setJdText = useSearchStore((s) => s.setJdText)
@@ -73,6 +75,7 @@ function CandidatesContent() {
     const { filters, setLoading, setError, setResults } = useSearchStore.getState()
     setLoading(true)
     setError("")
+    setSearchDegraded(false)
     try {
       const raw = filters as Record<string, unknown>
       const safeFilters: import('@/lib/api').SearchFilters = {}
@@ -84,6 +87,7 @@ function CandidatesContent() {
       const res = await api.searchCandidates(text, 20, safeFilters)
       if (res.success && res.data) {
         setResults(res.data.results, res.data.query)
+        setSearchDegraded(Boolean(res.data.degraded))
       } else {
         setError(res.error || "Search failed")
       }
@@ -98,7 +102,10 @@ function CandidatesContent() {
     const jdFromUrl = searchParams.get("jd")
     if (jdFromUrl && jdFromUrl !== useSearchStore.getState().jdText) {
       setJdText(jdFromUrl)
-      performSearch(jdFromUrl)
+      // URL param is an external input; kicking off the initial fetch is the
+      // intended mount sync (loading/results are the fetch lifecycle).
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      void performSearch(jdFromUrl)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
@@ -287,6 +294,18 @@ function CandidatesContent() {
             <p className="mt-2.5 flex items-center gap-1.5 text-[12px] text-danger">
               <span className="inline-block h-1.5 w-1.5 rounded-full bg-danger" />
               {error}
+            </p>
+          )}
+          {searchDegraded && !error && (
+            <p
+              role="status"
+              className="mt-2.5 flex items-start gap-1.5 rounded-md border border-warning/30 bg-warning/10 px-2.5 py-1.5 text-[12px] text-warning"
+            >
+              <span className="mt-1 inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
+              <span>
+                Semantic search index is offline — showing keyword &amp; skill matches from your
+                candidate database. Full AI ranking returns after the vector index is restored.
+              </span>
             </p>
           )}
         </motion.div>

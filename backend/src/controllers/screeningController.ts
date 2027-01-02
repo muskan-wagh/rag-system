@@ -10,7 +10,7 @@ import { enqueueScreeningJob, getScreeningQueue, screeningJobId } from '@/servic
 import { enqueueProgressionJob } from '@/services/queue/progressionQueue';
 import { parseJD } from '@/services/llm/parseJD';
 import { generateEmbedding } from '@/services/embedding';
-import { searchByEmbedding } from '@/services/qdrant/searchCandidates';
+import { searchByEmbedding } from '@/services/vector';
 import { computeSkillScore } from '@/services/ranking/skillMatcher';
 import { computeExperienceScore } from '@/services/ranking/experienceMatcher';
 import { computeEducationScore } from '@/services/ranking/educationMatcher';

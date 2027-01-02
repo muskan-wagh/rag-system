@@ -221,7 +221,7 @@ Also hardened the test double (`backend/tests/helpers/fakeSupabase.ts`):
   swallowing them, matching supabase-js — idempotency and race-recovery paths
   (23505) are now genuinely exercised.
 * INSERT/UPSERT emulate Postgres column defaults (uuid `id`, `created_at`,
-  `updated_at`, and the `assessments.snapshot_version = 0` default驾照 from
+  `updated_at`, and the `assessments.snapshot_version = 0` default from
   migration 20261010) so production code that reads generated columns back gets
   a faithful result.
 
@@ -231,3 +231,137 @@ Env gotcha unchanged from the audit:
   has no delimited env var, so the deployed frontend still needs
   `NEXT_PUBLIC_API_URL=https://rag-system-lcwf.onrender.com` set in Vercel plus
   a redeploy (see "Deployment actions" below).
+
+## 2026-12-31 — Qdrant cluster deleted + candidate-search router bug
+
+### Live incident (read-only verified)
+
+`GET https://rag-system-lcwf.onrender.com/health` now returns **HTTP 503**:
+
+```json
+{ "status": "degraded", "checks": { "qdrant": false, "supabase": true } }
+```
+
+The free Qdrant cluster (`...eu-west-2-0.aws.cloud.qdrant.io`) was paused and
+then deleted by Qdrant Cloud after inactivity. Supabase is healthy. Impact by
+feature (verified in code):
+
+| Feature | Depends on Qdrant? | Behaviour with the cluster gone |
+| --- | --- | --- |
+| Jobs, pipeline/workspace, assessments, invites, candidate take, scoring, decisions, interviews, offers | No (Supabase only) | **Unaffected** |
+| AI screening per candidate | Yes, but guarded | `searchByEmbedding(...).catch(() => [])` → neutral 0.5 semantic score; skills/exp/edu scoring still run |
+| Candidate compare | Yes, with fallback | `retrieveCandidateByIds` falls back to Supabase rows |
+| **AI candidate search** (`POST /api/candidates/search`) | Yes, was unguarded | **Previously 500**; now keyword/skill fallback (see below) |
+
+### Second bug found while tracing this: `/search` was shadowed by ownership middleware
+
+`candidateRoutes.ts` mounted `router.use('/:id', requireOwnedCandidateMiddleware)`.
+Middleware at `/:id` is a **prefix match**, so it also matched static routes
+like `POST /search` with `req.params.id = 'search'`, ran the ownership lookup
+for a candidate with id `search`, and returned **404 Candidate not found**.
+AI search/compare/batch were therefore unreachable at the router layer even
+with a healthy vector cluster. Fixed by switching to
+`router.param('id', …)`, which only fires for routes that actually declare
+`:id`. Ownership on all `/:id/*` routes is unchanged (regression-covered by
+the existing ownership tests + E2E leg 6).
+
+### Code changes (uncommitted on top of `06002c1`)
+
+* `services/qdrant/client.ts` — cached 30s `isQdrantAvailable()` single-flight
+  gate + `resetQdrantAvailability()`, so a dead cluster doesn't make every
+  search wait for its timeout.
+* `services/qdrant/supabaseFallbackSearch.ts` (new) — recruiter-scoped,
+  filter-aware keyword/skill search over the `candidates` table returning the
+  same `{ candidate, score }` shape. Tenant-scoped (never crosses recruiters).
+* `controllers/candidateController.ts` — search uses the gate, tries Qdrant,
+  and falls back to Supabase; response carries `degraded: true` +
+  `degradedReason`.
+* `server.ts` — `/health` returns **200 `degraded`** when only Qdrant is down
+  (core API is functional; this also stops Render deploy health checks from
+  failing on the vector outage). 503 is reserved for Supabase failure.
+* Frontend candidate search page shows an amber "semantic index offline —
+  keyword results" notice; API type includes the optional degraded fields.
+* `scripts/reindex-candidates.cjs` (new) — **dry-run by default**, Supabase
+  read-only, idempotent Qdrant upserts. `npm run qdrant:reindex` previews;
+  `npm run qdrant:reindex:apply` rebuilds the 384-d collection.
+* E2E leg 8 covers the fallback + tenant isolation + skill filters.
+  Backend **492/492**, frontend **24/24**, both tsc/eslint/build clean.
+
+### Restoring semantic search (ops steps)
+
+1. Create a new Qdrant cluster (Qdrant Cloud free tier or self-hosted).
+2. In Render → backend service → Environment, set
+   `QDRANT_URL` and `QDRANT_API_KEY` to the new cluster (the old values point
+   at the deleted host). Redeploy.
+3. Rebuild vectors from surviving Supabase data (36 candidates; 32 with
+   parsed/resume content at time of writing):
+   ```bash
+   # with the new QDRANT_URL/QDRANT_API_KEY in backend/.env
+   cd backend
+   node scripts/reindex-candidates.cjs            # preview, no writes
+   node scripts/reindex-candidates.cjs --apply    # create collection + upsert
+   ```
+   The script recreates the `candidates` collection (384-d Cosine) and payload
+   indexes exactly as the resume worker writes them.
+4. Verify: `curl $API/health` → `status:"ok"`, `qdrant:true`; run an AI
+   candidate search and confirm no degraded banner.
+
+### Still-blocked production items (unchanged)
+
+* Vercel `https://hirestack-vert.vercel.app` remains a stale deployment:
+  `/dashboard`, `/candidates`, `/assessments`, `/assessments/new`, `/jobs`,
+  `/performance` all return the Vercel **404 HTML** (re-verified
+  2026-12-31). Set `NEXT_PUBLIC_API_URL=https://rag-system-lcwf.onrender.com`
+  in the Vercel project and redeploy the current `main`.
+* `CLIENT_URL` on Render should be checked — assessment invite emails build
+  links from it; if it defaults to `http://localhost:3000`, set it to the real
+  frontend origin.
+
+### 2026-12-31 (later) — Upstash Vector migration IMPLEMENTED and backfilled
+
+Decision: replace the deleted Qdrant free cluster with an **Upstash Vector
+free index** (serverless — no idle cluster to delete). The user created the
+index and added `UPSTASH_VECTOR_REST_URL` / `UPSTASH_VECTOR_REST_TOKEN` to
+both `backend/.env` and the Render backend environment.
+
+Index facts (verified via the Upstash API):
+
+* URL host: `epic-wren-5973-us1-vector.upstash.io`
+* **dimension 384, metric COSINE** — matches `Xenova/all-MiniLM-L6-v2`.
+* Backfill: `node scripts/reindex-upstash.cjs --apply` →
+  **32/32 candidate vectors upserted** (36 candidate rows; 32 with parsed
+  resume content). Live semantic probes returned relevant rankings
+  (`Node.js/SQL` query → Node candidates top @ ~0.73; `Figma/designer` query →
+  the Figma-skilled designer top @ 0.734).
+
+Code (uncommitted on top of `06002c1`):
+
+* `services/vector/` — provider seam: `types.ts` (contract + TTL gate),
+  `index.ts` (selects `qdrant` | `upstash`), `upstashProvider.ts`
+  (`@upstash/vector` SDK), `candidateFilters.ts`, `candidateMapping.ts`.
+* Call sites moved to the seam: `candidateController`, `screeningController`,
+  `worker` (resume upsert), `server` (`/health` now reports
+  `vector` + `vectorProvider`; 200 `degraded` when only the vector store is
+  down), startup schema check.
+* `config` — `VECTOR_PROVIDER` explicit override; otherwise Upstash
+  auto-selected when both Upstash vars exist; Qdrant vars no longer required
+  for an Upstash deployment.
+* `scripts/reindex-upstash.cjs` (+ `npm run vector:reindex[:apply]`) —
+  dry-run-default, Supabase read-only, idempotent upserts.
+* `tests/upstashVectorProvider.test.ts` — 11 tests (mapping, filters,
+  pagination, upsert shape, fetch order, vector retrieval, health/dimension).
+  Backend suite now **503/503 (32 files)**, tsc + build clean.
+
+**Remaining deploy step:** the running Render service still executes the OLD
+build, which only reads `QDRANT_*` and ignores `UPSTASH_*`. The new code must
+be committed and pushed to `main`; Render then auto-deploys and selects
+Upstash from the env vars. Verify after deploy:
+
+```bash
+curl https://rag-system-lcwf.onrender.com/health
+# expect: {"status":"ok","vectorProvider":"upstash",
+#          "checks":{"vector":true,"supabase":true}, ...}
+```
+
+The Vercel frontend redeploy (`NEXT_PUBLIC_API_URL` + redeploy) is still the
+separate fix for the live 404 pages.

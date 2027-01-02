@@ -25,3 +25,41 @@ export async function healthCheck(): Promise<boolean> {
     return false;
   }
 }
+
+/**
+ * Cached availability gate.
+ *
+ * A deleted/paused Qdrant cluster makes every request pay the connection
+ * timeout before failing. Search/screening callers use this gate to skip the
+ * vector path immediately when the cluster is known down, while still
+ * re-probing periodically so a restored cluster (or a newly configured one)
+ * is picked up without an API restart.
+ */
+const AVAILABILITY_TTL_MS = 30_000;
+let availability: { up: boolean; checkedAt: number } | null = null;
+let availabilityProbe: Promise<boolean> | null = null;
+
+export async function isQdrantAvailable(): Promise<boolean> {
+  const now = Date.now();
+  if (availability && now - availability.checkedAt < AVAILABILITY_TTL_MS) {
+    return availability.up;
+  }
+  // Single-flight: concurrent requests share one probe.
+  if (!availabilityProbe) {
+    availabilityProbe = healthCheck()
+      .then((up) => {
+        availability = { up, checkedAt: Date.now() };
+        return up;
+      })
+      .finally(() => {
+        availabilityProbe = null;
+      });
+  }
+  return availabilityProbe;
+}
+
+/** Test/ops helper — force the next call to re-probe. */
+export function resetQdrantAvailability(): void {
+  availability = null;
+  availabilityProbe = null;
+}

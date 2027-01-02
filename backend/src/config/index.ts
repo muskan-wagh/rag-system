@@ -4,10 +4,16 @@ if (process.env.NODE_ENV !== "production") {
   dotenv.config();
 }
 
-const REQUIRED_VARS = ["REDIS_URL", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "QWEN_API_KEY", "QDRANT_URL", "QDRANT_API_KEY", "CLERK_SECRET_KEY"];
+const REQUIRED_VARS = ["REDIS_URL", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "QWEN_API_KEY", "CLERK_SECRET_KEY"];
 for (const v of REQUIRED_VARS) {
   console.log(`[startup] ${v}: ${process.env[v] ? "present" : "MISSING"}`);
 }
+console.log(
+  `[startup] VECTOR_PROVIDER: ${process.env.VECTOR_PROVIDER ?? "(auto)"} → ${
+    process.env.VECTOR_PROVIDER ||
+    (process.env.UPSTASH_VECTOR_REST_URL && process.env.UPSTASH_VECTOR_REST_TOKEN ? "upstash" : "qdrant")
+  }`,
+);
 console.log(`[startup] NODE_ENV: ${process.env.NODE_ENV ?? "MISSING"}`);
 console.log(`[startup] CWD: ${process.cwd()}`);
 
@@ -147,11 +153,48 @@ export const config = Object.freeze({
     url: required("REDIS_URL"),
   },
 
+  // Vector search provider.
+  //
+  // The app ships two interchangeable stores behind services/vector:
+  //   - "qdrant"  : self-hosted/Qdrant Cloud collection (original provider)
+  //   - "upstash" : Upstash Vector serverless index (added after the Qdrant
+  //                 free cluster was deleted for inactivity)
+  //
+  // Resolution: explicit VECTOR_PROVIDER wins. Otherwise Upstash is selected
+  // automatically when both UPSTASH_VECTOR_REST_URL and TOKEN are present,
+  // preserving zero-config deploys that only add the Upstash env vars.
+  vector: (() => {
+    const upstashUrl = optional("UPSTASH_VECTOR_REST_URL", "");
+    const upstashToken = optional("UPSTASH_VECTOR_REST_TOKEN", "");
+    const explicit = optional("VECTOR_PROVIDER", "").toLowerCase();
+    const provider =
+      explicit === "upstash" || explicit === "qdrant"
+        ? explicit
+        : upstashUrl && upstashToken
+          ? "upstash"
+          : "qdrant";
+    return {
+      provider: provider as "qdrant" | "upstash",
+      upstash: { url: upstashUrl, token: upstashToken },
+    };
+  })(),
+
+  // Qdrant credentials are only required when VECTOR_PROVIDER=qdrant. They
+  // default to empty so an Upstash-only deployment (and the offline test env,
+  // which forces qdrant anyway with dummy values) can boot.
   qdrant: {
-    url: required("QDRANT_URL"),
-    apiKey: required("QDRANT_API_KEY"),
+    url: optional("QDRANT_URL", ""),
+    apiKey: optional("QDRANT_API_KEY", ""),
     collectionName: optional("QDRANT_COLLECTION_NAME", "candidates"),
     vectorSize: 384,
     distance: "Cosine" as const,
   },
 });
+
+/** Fail fast on an invalid vector configuration rather than at first query. */
+if (config.vector.provider === "upstash" && (!config.vector.upstash.url || !config.vector.upstash.token)) {
+  throw new Error("VECTOR_PROVIDER=upstash requires UPSTASH_VECTOR_REST_URL and UPSTASH_VECTOR_REST_TOKEN.");
+}
+if (config.vector.provider === "qdrant" && (!config.qdrant.url || !config.qdrant.apiKey)) {
+  throw new Error("VECTOR_PROVIDER=qdrant requires QDRANT_URL and QDRANT_API_KEY.");
+}

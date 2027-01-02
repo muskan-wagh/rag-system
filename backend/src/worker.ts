@@ -1,6 +1,5 @@
 import { Worker, Job, UnrecoverableError } from 'bullmq';
 import { ensureRedisConnected, shutdownRedis } from '@/services/redis/manager';
-import { config } from '@/config';
 import { logger } from '@/utils/logger';
 import { downloadResumeFile } from '@/services/supabase/storage';
 import { updateCandidate, updateCandidateSafe, insertSkills, insertExperience } from '@/services/supabase/database';
@@ -8,7 +7,7 @@ import { extractResumeText, sanitizeText } from '@/services/resume-parser';
 import { generateEmbedding } from '@/services/embedding';
 import { parseResume } from '@/services/llm/parseResume';
 import { calculateFlightRisk } from '@/services/llm/flightRisk';
-import { getQdrantClient } from '@/services/qdrant/client';
+import { upsertCandidateVectors } from '@/services/vector';
 import { publishEvent } from '@/services/events';
 import { runStartupRecovery } from '@/services/recovery';
 import { startEmailWorker } from '@/services/queue/emailWorker';
@@ -155,11 +154,11 @@ async function processResumeJob(job: Job): Promise<void> {
         );
       }
 
-      // Step 7: Upsert to Qdrant (after DB is committed)
-      logger.info('WORKER: Step 7/8 — Upserting to Qdrant', logCtx);
-      const qdrant = getQdrantClient();
-      await qdrant.upsert(config.qdrant.collectionName, {
-        points: [{
+      // Step 7: Upsert to the active vector store (after DB is committed).
+      // The provider seam writes to Qdrant or Upstash based on VECTOR_PROVIDER.
+      logger.info('WORKER: Step 7/8 — Upserting candidate vector', logCtx);
+      await upsertCandidateVectors([
+        {
           id: candidateId,
           vector: embedding,
           payload: {
@@ -173,8 +172,8 @@ async function processResumeJob(job: Job): Promise<void> {
             summary: cleanText.slice(0, 500),
             source: source || '',
           },
-        }],
-      });
+        },
+      ]);
 
       // Step 8: Publish completion event
       logger.info('WORKER: Step 8/8 — Publishing completion event', logCtx);

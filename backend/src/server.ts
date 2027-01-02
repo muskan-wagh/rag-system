@@ -8,12 +8,11 @@ import { requestLogger } from '@/middleware/logger';
 import { errorHandler } from '@/middleware/errorHandler';
 import { ErrorCodes } from '@/middleware/errorCodes';
 import { apiNotFoundHandler, notFoundHandler } from '@/middleware/notFound';
-import { createCollection } from '@/services/qdrant/createCollection';
+import { ensureVectorSchema, vectorHealthCheck, vectorProviderName } from '@/services/vector';
 import { ensureResumeBucket } from '@/services/supabase/storage';
 import { authMiddleware } from '@/middleware/auth';
 import { rateLimiter } from '@/middleware/rateLimit';
 import { initWebSocketServer } from '@/services/websocket';
-import { healthCheck as qdrantHealth } from '@/services/qdrant/client';
 import { getSupabaseClient } from '@/services/supabase/client';
 import { ensureRedisConnected, setRedisClientOrigin } from '@/services/redis/manager';
 import routes from '@/routes';
@@ -59,8 +58,9 @@ app.get('/', (_req, res) => {
 });
 
 app.get('/health', async (_req, res) => {
+  const vectorProvider = vectorProviderName();
   const checks = {
-    qdrant: await qdrantHealth(),
+    vector: await vectorHealthCheck(),
     supabase: false,
   };
 
@@ -72,8 +72,24 @@ app.get('/health', async (_req, res) => {
     checks.supabase = false;
   }
 
-  const healthy = checks.qdrant && checks.supabase;
-  res.status(healthy ? 200 : 503).json({ status: healthy ? 'ok' : 'degraded', checks, timestamp: new Date().toISOString() });
+  // Supabase is the system of record — without it the API cannot serve core
+  // traffic (jobs, pipeline, assessments, invites). The vector store only
+  // powers semantic candidate search; that path degrades to keyword search, so
+  // a dead vector cluster must NOT turn the whole service 503 (which also made
+  // Render deploy health checks fail after the free Qdrant cluster was deleted
+  // for inactivity). The body still reports vector:false / status:'degraded'.
+  const coreHealthy = checks.supabase;
+  const status = !checks.supabase
+    ? 'unhealthy'
+    : checks.vector
+      ? 'ok'
+      : 'degraded';
+  res.status(coreHealthy ? 200 : 503).json({
+    status,
+    vectorProvider,
+    checks,
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // Protected API — everything under /api requires Clerk auth (except
@@ -165,10 +181,10 @@ async function start(): Promise<void> {
   }
 
   try {
-    await createCollection();
-    logger.info('Qdrant collection ready');
+    await ensureVectorSchema();
+    logger.info('Vector store schema ready');
   } catch (error) {
-    logger.error('Failed to initialize Qdrant collection', { error });
+    logger.error('Failed to initialize vector store schema', { error });
   }
 
   try {

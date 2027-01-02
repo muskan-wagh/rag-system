@@ -63,7 +63,17 @@ const router = Router();
 // middleware only proves identity; this proves the candidate belongs to that
 // recruiter. Without it, any authenticated recruiter could read PII, private
 // notes, and mutate (hire/reject/email) any candidate in the system.
-router.use('/:id', requireOwnedCandidateMiddleware);
+//
+// Registered as a PARAM callback, NOT `router.use('/:id', ...)`: middleware
+// mounted at `/:id` is a PREFIX match, so it also captured static collection
+// routes such as POST /search (req.params.id === 'search'), ran the ownership
+// lookup for a candidate with id "search", and returned 404 "Candidate not
+// found" — making AI search/compare/batch unreachable whenever Qdrant was
+// down (and even when it was healthy). Param callbacks fire only for routes
+// that actually declare `:id`, leaving /search, /compare and /batch intact.
+router.param('id', (req, res, next) => {
+  requireOwnedCandidateMiddleware(req, res, next);
+});
 
 router.get('/', getAllCandidatesHandler);
 router.post('/search', validate(searchSchema), searchCandidatesHandler);
